@@ -62,7 +62,7 @@ src/
 - `apiRequest` — V2 calls against `https://api.productboard.com/v2`, JSON body, bearer auth.
 - `paginatedRequest` — V2 cursor pagination via `links.next` (no `pageSize` control; ~100/page).
 
-Both share the same retry-on-429 logic with `Retry-After` honoring and the same error shape (`ProductboardApiError`). V2 error bodies have the form `{errors:[{code,title,detail}]}`. A 403 `access.missing_scope` is rewritten to say whether re-authorization can fix it, whether the user's role does not allow the scope, or whether a PAT lacks it.
+Both share the same retry-on-429 logic with `Retry-After` honoring and the same error shape (`ProductboardApiError`). V2 error bodies have the form `{errors:[{code,title,detail}]}`. A 403 `access.missing_scope` is rewritten by `describeMissingScope()` to say what fixes it: a restart (only when `AuthResolution.wouldUpgradeRequest(scope)` is true), deleting `tokens.json` and signing in again (throttled upgrade, or a delete scope without opt-in), adding the scope to `PRODUCTBOARD_OAUTH_SCOPES`, or nothing because the role does not allow the scope; PATs get their own wording.
 
 **Tool modules.** Each `tools/*.ts` file exports a single `registerXTools(server)` function that calls `server.tool(name, description, zodSchema, handler)` for each tool. Handlers wrap calls in `try/catch` and return `toolResult(data)` or `toolError(err)`. New tools should follow this same shape; do not invent new error formats.
 

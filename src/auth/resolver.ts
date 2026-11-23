@@ -10,6 +10,7 @@ import {
   isAuthError,
   isMissingRequiredClientSecret,
   resolveClientSecret,
+  resolveFixedScopes,
   missingScopes,
   setupHint,
   targetScopes,
@@ -135,13 +136,6 @@ async function resolveOrRegisterClient(callbackPort: number): Promise<string> {
   return registered.clientId;
 }
 
-function resolveFixedScopes(): string[] | undefined {
-  const raw = process.env.PRODUCTBOARD_OAUTH_SCOPES?.trim();
-  if (!raw) return undefined;
-  // Accept space- or comma-separated.
-  return raw.split(/[\s,]+/).filter(Boolean);
-}
-
 /** Legacy scope names that have a granular replacement; never re-requested on upgrade. */
 const REPLACED_LEGACY_SCOPES: readonly string[] = ["members_pii:read"];
 
@@ -231,6 +225,10 @@ function makePatResolution(token: string): AuthResolution {
     getRole() {
       // A PAT carries no role claim we can rely on.
       return "unknown";
+    },
+    wouldUpgradeRequest() {
+      // PATs have no upgrade flow.
+      return false;
     },
   };
 }
@@ -457,6 +455,10 @@ function makeOauthResolution(): AuthResolution {
     },
     getRole() {
       return tokens?.role ?? (tokens ? decodeTokenRole(tokens.accessToken) : "unknown");
+    },
+    wouldUpgradeRequest(scope: string) {
+      if (!tokens) return false;
+      return shouldAttemptUpgrade(tokens, new Date(), fixedScopes !== undefined)?.includes(scope) ?? false;
     },
   };
 }
