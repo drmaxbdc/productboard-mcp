@@ -4,7 +4,6 @@ import { setupHint, targetScopes } from "../auth/types.js";
 import type { AuthError, AuthResolution, PbRole } from "../auth/types.js";
 
 const BASE_URL = "https://api.productboard.com/v2";
-const V1_BASE_URL = "https://api.productboard.com";
 const MAX_RETRIES = 3;
 
 let resolution: AuthResolution | null = null;
@@ -27,7 +26,7 @@ function requireResolution(): AuthResolution {
   return resolution;
 }
 
-async function buildHeaders(v1: boolean): Promise<Record<string, string>> {
+async function buildHeaders(): Promise<Record<string, string>> {
   const bearer = await requireResolution().getBearer();
   // Defense-in-depth: tokens MUST NOT contain CR/LF or leading/trailing whitespace.
   // Productboard's API echoes malformed Authorization values back in error messages,
@@ -39,13 +38,11 @@ async function buildHeaders(v1: boolean): Promise<Record<string, string>> {
         "Check the value for accidentally-included label text or trailing newlines."
     );
   }
-  const headers: Record<string, string> = {
+  return {
     Authorization: `Bearer ${cleanBearer}`,
     Accept: "application/json",
     "Content-Type": "application/json",
   };
-  if (v1) headers["X-Version"] = "1";
-  return headers;
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -140,33 +137,22 @@ export async function apiRequest<T>(
   path: string,
   body?: unknown
 ): Promise<T> {
-  return performRequest<T>(method, path, body, false);
-}
-
-/** V1-equivalent of apiRequest — adds X-Version: 1 header, uses V1_BASE_URL. */
-export async function v1ApiRequest<T>(
-  method: string,
-  path: string,
-  body?: unknown
-): Promise<T> {
-  return performRequest<T>(method, path, body, true);
+  return performRequest<T>(method, path, body);
 }
 
 async function performRequest<T>(
   method: string,
   path: string,
-  body: unknown,
-  v1: boolean
+  body: unknown
 ): Promise<T> {
-  const base = v1 ? V1_BASE_URL : BASE_URL;
-  const url = path.startsWith("http") ? path : `${base}${path}`;
+  const url = path.startsWith("http") ? path : `${BASE_URL}${path}`;
   let refreshed401 = false;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
       const response = await fetch(url, {
         method,
-        headers: await buildHeaders(v1),
+        headers: await buildHeaders(),
         body: body ? JSON.stringify(body) : undefined,
       });
       return await handleResponse<T>(response);
@@ -186,12 +172,12 @@ async function performRequest<T>(
       if (isStatusError(error, 401)) {
         if (refreshed401) {
           // We already refreshed once and still got 401 — surface as hard error.
-          throw convertUnauthorizedToError(v1);
+          throw convertUnauthorizedToError();
         }
         const newBearer = await requireResolution().handleUnauthorized();
         if (newBearer === null) {
           // PAT mode (no recovery) — surface the switch hint.
-          throw convertUnauthorizedToError(v1);
+          throw convertUnauthorizedToError();
         }
         // OAuth: we have a refreshed token. Retry the original request once.
         refreshed401 = true;
@@ -217,7 +203,7 @@ function isStatusError(error: unknown, status: number): boolean {
   );
 }
 
-function convertUnauthorizedToError(v1: boolean): Error {
+function convertUnauthorizedToError(): Error {
   const r = resolution;
   if (r?.mode === "pat") {
     return new ProductboardApiError({
@@ -235,11 +221,11 @@ function convertUnauthorizedToError(v1: boolean): Error {
   }
   return new ProductboardApiError({
     status: 401,
-    message: `OAuth refresh failed twice on a ${v1 ? "V1" : "V2"} request. Restart MCP to re-authorize.`,
+    message: "OAuth refresh failed twice on a request. Restart MCP to re-authorize.",
   });
 }
 
-// ── V2 pagination (unchanged from prior version) ───────────────────────
+// ── V2 pagination ──────────────────────────────────────────────────────
 
 export async function paginatedRequest<T>(
   path: string,
@@ -291,55 +277,4 @@ export async function paginatedRequest<T>(
   }
 
   return { data: trimmed, nextPageCursor };
-}
-
-// ── V1 pagination (unchanged from prior version) ───────────────────────
-
-export async function v1PaginatedRequest<T>(
-  pathOrUrl: string,
-  params?: Record<string, string | number | boolean | undefined>,
-  limit?: number
-): Promise<{ data: T[]; nextPageCursor?: string; totalResults?: number }> {
-  const maxItems = limit ?? 25;
-  const allItems: T[] = [];
-  let totalResults: number | undefined;
-  let lastCursor: string | undefined;
-
-  const url = new URL(pathOrUrl.startsWith("http") ? pathOrUrl : `${V1_BASE_URL}${pathOrUrl}`);
-  if (params) {
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined) {
-        url.searchParams.set(key, String(value));
-      }
-    }
-  }
-  if (!url.searchParams.has("pageLimit")) {
-    url.searchParams.set("pageLimit", String(Math.min(maxItems, 100)));
-  }
-
-  let currentUrl = url.toString();
-
-  while (allItems.length < maxItems) {
-    const response = await v1ApiRequest<{
-      data: T[];
-      pageCursor?: string;
-      totalResults?: number;
-    }>("GET", currentUrl);
-
-    if (response.totalResults !== undefined) totalResults = response.totalResults;
-    if (response.data) allItems.push(...response.data);
-    lastCursor = response.pageCursor;
-
-    if (!response.pageCursor || allItems.length >= maxItems) break;
-
-    const nextUrl = new URL(currentUrl);
-    nextUrl.searchParams.set("pageCursor", response.pageCursor);
-    currentUrl = nextUrl.toString();
-  }
-
-  return {
-    data: allItems.slice(0, maxItems),
-    nextPageCursor: lastCursor,
-    totalResults,
-  };
 }
