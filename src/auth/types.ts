@@ -82,6 +82,8 @@ export interface AuthResolution {
    * possible, propagate the 401 with a switch-to-OAuth hint".
    */
   handleUnauthorized(): Promise<string | null>;
+  /** Productboard role of the current user, or "unknown" when it cannot be determined (always so for PATs). */
+  getRole(): PbRole;
 }
 
 /** Scopes every non-viewer role can hold. */
