@@ -1,8 +1,9 @@
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createAuthError, setupHint } from "./types.js";
 import { PRODUCTBOARD_OAUTH_ISSUER } from "./types.js";
+import { writeJsonAtomic } from "./token-store.js";
 
 const REGISTRATION_URL = `${PRODUCTBOARD_OAUTH_ISSUER}/oauth2/register`;
 
@@ -99,21 +100,12 @@ export async function readRegistration(): Promise<RegistrationFile | null> {
   return r as RegistrationFile;
 }
 
-/**
- * Atomic write: stage to registration.json.tmp with 0600 perms, then rename().
- * POSIX rename is atomic — concurrent readers see either the old file or the new, never partial.
- */
+/** Atomically persist registration.json with 0600 perms (see writeJsonAtomic). */
 export async function writeRegistration(r: RegistrationFile): Promise<void> {
   const path = getRegistrationPath();
-  const tmpPath = `${path}.tmp`;
   try {
-    await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await fs.writeFile(tmpPath, JSON.stringify(r, null, 2), { mode: 0o600 });
-    await fs.rename(tmpPath, path);
+    await writeJsonAtomic(path, r);
   } catch (err: unknown) {
-    // Best-effort cleanup of the staged tmp file; ignore failures since the
-    // original error is more important and the tmp file may not exist.
-    try { await fs.unlink(tmpPath); } catch { /* ignore */ }
     const e = err as Error;
     throw createAuthError(
       "filesystem",
