@@ -1,7 +1,7 @@
 import { ProductboardApiError } from "../utils.js";
 import type { PaginatedResponse } from "../types.js";
-import { setupHint } from "../auth/types.js";
-import type { AuthError, AuthResolution } from "../auth/types.js";
+import { setupHint, targetScopes } from "../auth/types.js";
+import type { AuthError, AuthResolution, PbRole } from "../auth/types.js";
 
 const BASE_URL = "https://api.productboard.com/v2";
 const V1_BASE_URL = "https://api.productboard.com";
@@ -52,6 +52,41 @@ async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Explain a 403 `access.missing_scope` in terms the user can act on: whether
+ * restarting (re-authorizing) can fix it, or whether their role or PAT cannot.
+ */
+export function describeMissingScope(
+  scope: string,
+  mode: "pat" | "oauth",
+  role: PbRole
+): string {
+  if (mode === "pat") {
+    return (
+      `Productboard rejected the request: your personal access token lacks the required scope ${scope}. ` +
+      `Create a new personal access token that includes ${scope}, or switch to OAuth by unsetting PRODUCTBOARD_ACCESS_TOKEN and restarting this MCP server.` +
+      setupHint()
+    );
+  }
+  if (targetScopes(role, { allowDelete: true }).includes(scope)) {
+    return (
+      `Productboard rejected the request: the current authorization is missing the required scope ${scope}, ` +
+      `which your Productboard role (${role}) can hold. Restart the MCP server to re-authorize: ` +
+      `it requests the missing scope automatically at startup and opens a browser for you to approve it.`
+    );
+  }
+  if (role === "unknown") {
+    return (
+      `Productboard rejected the request: the required scope ${scope} is missing, and your Productboard role could not be determined, ` +
+      `so it is unclear whether re-authorizing would help. Ask a Productboard admin whether your role allows ${scope}.`
+    );
+  }
+  return (
+    `Productboard rejected the request: your Productboard role (${role}) does not allow ${scope}, ` +
+    `so this tool is unavailable for your account. Ask a Productboard admin if you need a role that grants it.`
+  );
+}
+
 async function handleResponse<T>(response: Response): Promise<T> {
   if (response.ok) {
     if (response.status === 204) return undefined as T;
@@ -72,7 +107,15 @@ async function handleResponse<T>(response: Response): Promise<T> {
   let details: unknown;
   try {
     const body = await response.json();
-    if (body.errors?.length) {
+    const first = body.errors?.[0];
+    const scope =
+      response.status === 403 && first?.code === "access.missing_scope"
+        ? /Missing required scope (\S+)/.exec(String(first.detail ?? ""))?.[1]
+        : undefined;
+    if (scope) {
+      const r = requireResolution();
+      message = describeMissingScope(scope, r.mode, r.getRole());
+    } else if (body.errors?.length) {
       message = body.errors
         .map((e: { title?: string; detail?: string }) => e.detail || e.title)
         .join("; ");

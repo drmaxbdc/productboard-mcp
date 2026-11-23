@@ -207,6 +207,10 @@ function makePatResolution(token: string): AuthResolution {
       // PAT cannot recover — the caller should propagate the 401 with a switch hint.
       return null;
     },
+    getRole() {
+      // A PAT carries no role claim we can rely on.
+      return "unknown";
+    },
   };
 }
 
@@ -429,6 +433,9 @@ function makeOauthResolution(): AuthResolution {
         setupError = toAuthError(err);
         throw err;
       }
+    },
+    getRole() {
+      return tokens?.role ?? (tokens ? decodeTokenRole(tokens.accessToken) : "unknown");
     },
   };
 }
