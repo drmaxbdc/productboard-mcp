@@ -84,6 +84,23 @@ export interface AuthResolution {
   handleUnauthorized(): Promise<string | null>;
   /** Productboard role of the current user, or "unknown" when it cannot be determined (always so for PATs). */
   getRole(): PbRole;
+  /**
+   * True when restarting the MCP server would request `scope` through the startup
+   * scope upgrade (not throttled, not fixed by PRODUCTBOARD_OAUTH_SCOPES, and part
+   * of the upgrade request). Always false for PATs.
+   */
+  wouldUpgradeRequest(scope: string): boolean;
+}
+
+/**
+ * Parse PRODUCTBOARD_OAUTH_SCOPES (space- or comma-separated). Returns undefined
+ * when unset or blank; when set, the scopes are requested verbatim and all role
+ * logic and upgrades are skipped.
+ */
+export function resolveFixedScopes(): string[] | undefined {
+  const raw = process.env.PRODUCTBOARD_OAUTH_SCOPES?.trim();
+  if (!raw) return undefined;
+  return raw.split(/[\s,]+/).filter(Boolean);
 }
 
 /** Scopes every non-viewer role can hold. */

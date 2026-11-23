@@ -1,6 +1,7 @@
 import { ProductboardApiError } from "../utils.js";
 import type { PaginatedResponse } from "../types.js";
-import { setupHint, targetScopes } from "../auth/types.js";
+import { resolveFixedScopes, setupHint, targetScopes } from "../auth/types.js";
+import { getTokenPath } from "../auth/token-store.js";
 import type { AuthError, AuthResolution, PbRole } from "../auth/types.js";
 
 const BASE_URL = "https://api.productboard.com/v2";
@@ -50,13 +51,17 @@ async function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Explain a 403 `access.missing_scope` in terms the user can act on: whether
- * restarting (re-authorizing) can fix it, or whether their role or PAT cannot.
+ * Explain a 403 `access.missing_scope` in terms the user can act on: whether a
+ * restart would request the scope, whether signing in again (or editing
+ * PRODUCTBOARD_OAUTH_SCOPES) is needed, or whether their role or PAT cannot hold it.
+ * `wouldUpgradeRequest`: a restart's startup upgrade would request `scope`
+ * (AuthResolution.wouldUpgradeRequest). `fixedScopes`: PRODUCTBOARD_OAUTH_SCOPES is set.
  */
 export function describeMissingScope(
   scope: string,
   mode: "pat" | "oauth",
-  role: PbRole
+  role: PbRole,
+  restart: { wouldUpgradeRequest?: boolean; fixedScopes?: boolean } = {}
 ): string {
   if (mode === "pat") {
     return (
@@ -65,11 +70,21 @@ export function describeMissingScope(
       setupHint()
     );
   }
-  if (targetScopes(role, { allowDelete: true }).includes(scope)) {
+  const prefix = `Productboard rejected the request: the current authorization is missing the required scope ${scope}`;
+  if (restart.wouldUpgradeRequest) {
+    return `${prefix}. Restart the MCP server; it will ask you to approve ${scope} in the browser.`;
+  }
+  const roleCanHold = targetScopes(role, { allowDelete: true }).includes(scope);
+  if (role !== "unknown" && !roleCanHold) {
     return (
-      `Productboard rejected the request: the current authorization is missing the required scope ${scope}, ` +
-      `which your Productboard role (${role}) can hold. Restart the MCP server to re-authorize: ` +
-      `it requests the missing scope automatically at startup and opens a browser for you to approve it.`
+      `Productboard rejected the request: your Productboard role (${role}) does not allow ${scope}, ` +
+      `so this tool is unavailable for your account. Ask a Productboard admin if you need a role that grants it.`
+    );
+  }
+  if (restart.fixedScopes) {
+    return (
+      `${prefix}. PRODUCTBOARD_OAUTH_SCOPES fixes the requested scopes. ` +
+      `Add ${scope} to PRODUCTBOARD_OAUTH_SCOPES and restart the MCP server.`
     );
   }
   if (role === "unknown") {
@@ -78,9 +93,12 @@ export function describeMissingScope(
       `so it is unclear whether re-authorizing would help. Ask a Productboard admin whether your role allows ${scope}.`
     );
   }
+  const tickDelete = scope.endsWith(":delete")
+    ? `, ticking "Allow delete operations" on the sign-in page`
+    : "";
   return (
-    `Productboard rejected the request: your Productboard role (${role}) does not allow ${scope}, ` +
-    `so this tool is unavailable for your account. Ask a Productboard admin if you need a role that grants it.`
+    `${prefix}, which your Productboard role (${role}) can hold, but a restart alone will not request it. ` +
+    `Delete ${getTokenPath()} and restart the MCP server to sign in again${tickDelete}.`
   );
 }
 
@@ -111,7 +129,10 @@ async function handleResponse<T>(response: Response): Promise<T> {
         : undefined;
     if (scope) {
       const r = requireResolution();
-      message = describeMissingScope(scope, r.mode, r.getRole());
+      message = describeMissingScope(scope, r.mode, r.getRole(), {
+        wouldUpgradeRequest: r.wouldUpgradeRequest(scope),
+        fixedScopes: r.mode === "oauth" && resolveFixedScopes() !== undefined,
+      });
     } else if (body.errors?.length) {
       message = body.errors
         .map((e: { title?: string; detail?: string }) => e.detail || e.title)

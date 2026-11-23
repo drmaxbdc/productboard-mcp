@@ -9,10 +9,43 @@ test("describeMissingScope: contributor asking for analytics hears role disallow
   assert.match(msg, /analytics:read/);
 });
 
-test("describeMissingScope: admin missing a requestable scope is told to restart the MCP server", () => {
-  const msg = describeMissingScope("members:read", "oauth", "admin");
-  assert.match(msg, /restart the MCP server/i);
-  assert.match(msg, /members:read/);
+test("describeMissingScope: admin missing a scope a restart would request is told to restart the MCP server", () => {
+  const msg = describeMissingScope("members:read", "oauth", "admin", { wouldUpgradeRequest: true });
+  assert.match(msg, /Restart the MCP server; it will ask you to approve members:read in the browser\./);
+  assert.doesNotMatch(msg, /tokens\.json/);
+});
+
+test("describeMissingScope: role can hold the scope but a restart would not request it (throttled) -> delete tokens.json", () => {
+  const prev = process.env.PRODUCTBOARD_OAUTH_TOKEN_PATH;
+  process.env.PRODUCTBOARD_OAUTH_TOKEN_PATH = "/tmp/pb-test/tokens.json";
+  try {
+    const msg = describeMissingScope("entities:write", "oauth", "maker", { wouldUpgradeRequest: false });
+    assert.match(msg, /entities:write/);
+    assert.match(msg, /Delete \/tmp\/pb-test\/tokens\.json and restart/);
+    assert.doesNotMatch(msg, /Allow delete operations/);
+  } finally {
+    if (prev === undefined) delete process.env.PRODUCTBOARD_OAUTH_TOKEN_PATH;
+    else process.env.PRODUCTBOARD_OAUTH_TOKEN_PATH = prev;
+  }
+});
+
+test("describeMissingScope: delete scope without opt-in -> delete tokens.json and tick Allow delete operations", () => {
+  const msg = describeMissingScope("notes:delete", "oauth", "admin", { wouldUpgradeRequest: false });
+  assert.match(msg, /tokens\.json/);
+  assert.match(msg, /restart/i);
+  assert.match(msg, /"Allow delete operations"/);
+});
+
+test("describeMissingScope: fixed scopes -> add the scope to PRODUCTBOARD_OAUTH_SCOPES", () => {
+  const msg = describeMissingScope("teams:read", "oauth", "admin", { fixedScopes: true });
+  assert.match(msg, /Add teams:read to PRODUCTBOARD_OAUTH_SCOPES and restart/);
+  assert.doesNotMatch(msg, /tokens\.json/);
+});
+
+test("describeMissingScope: fixed scopes do not hide that the role cannot hold the scope", () => {
+  const msg = describeMissingScope("analytics:read", "oauth", "contributor", { fixedScopes: true });
+  assert.match(msg, /role .*contributor.* does not allow/i);
+  assert.doesNotMatch(msg, /re-?authoriz/i);
 });
 
 test("describeMissingScope: PAT mode blames the personal access token", () => {
@@ -26,10 +59,11 @@ test("describeMissingScope: unknown OAuth role says the role could not be determ
   assert.match(msg, /could not be determined/i);
 });
 
-function stubResolution(mode, role) {
+function stubResolution(mode, role, wouldUpgrade = false) {
   setAuthResolution({
     mode,
     getRole: () => role,
+    wouldUpgradeRequest: () => wouldUpgrade,
     async getBearer() {
       return "test-bearer";
     },
@@ -62,6 +96,20 @@ test("apiRequest: 403 access.missing_scope throws actionable message and keeps b
         assert.deepEqual(err.details, missingScopeBody);
         return true;
       }
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("apiRequest: 403 access.missing_scope asks the resolution whether a restart would request the scope", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    stubResolution("oauth", "admin", true);
+    stubFetch(403, missingScopeBody);
+    await assert.rejects(
+      () => apiRequest("GET", "/analytics/x"),
+      (err) => /Restart the MCP server; it will ask you to approve analytics:read/.test(err.message)
     );
   } finally {
     globalThis.fetch = realFetch;
