@@ -1,6 +1,7 @@
 import { readTokens, writeTokensAtomic } from "./token-store.js";
 import {
   createAuthError,
+  decodeTokenRole,
   describeTokenExchangeFailure,
   PRODUCTBOARD_OAUTH_TOKEN_URL,
   REFRESH_BUFFER_MS,
@@ -170,6 +171,10 @@ async function performRefresh(current: TokenFile): Promise<TokenFile> {
         now.getTime() + tokenBody.refresh_token_expires_in * 1000
       ).toISOString(),
       scope: tokenBody.scope ?? current.scope,
+      // Keep role metadata current; consent choice and upgrade throttle carry over.
+      role: decodeTokenRole(tokenBody.access_token),
+      allowDelete: current.allowDelete,
+      lastUpgradeAttemptAt: current.lastUpgradeAttemptAt,
     };
 
     try {
