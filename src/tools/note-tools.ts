@@ -1,8 +1,27 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { apiRequest, paginatedRequest, v1ApiRequest } from "../api/client.js";
-import { toolResult, toolError } from "../utils.js";
+import { apiRequest, paginatedRequest } from "../api/client.js";
+import { toolResult, toolError, ProductboardApiError } from "../utils.js";
 import type { Note } from "../types.js";
+
+/**
+ * Map a 404 `route.notFound` from the undocumented comments endpoint to a specific
+ * message; every other error passes through unchanged.
+ */
+export function describeCommentError(err: unknown): unknown {
+  if (err instanceof ProductboardApiError && err.status === 404) {
+    const details = err.details as { errors?: Array<{ code?: string }> } | undefined;
+    if (details?.errors?.[0]?.code === "route.notFound") {
+      return new ProductboardApiError({
+        status: 404,
+        message:
+          "Productboard no longer accepts comments on this undocumented endpoint (POST /v2/notes/{id}/comments returned route.notFound).",
+        details: err.details,
+      });
+    }
+  }
+  return err;
+}
 
 /** Maximum notes scanned by search_notes when it has to post-filter on tags client-side. */
 export const ALLTAGS_SCAN_CAP = 2000;
@@ -346,33 +365,30 @@ export function registerNoteTools(server: McpServer) {
 
   server.tool(
     "add_note_comment",
-    "DEPRECATED — will stop working on 2026-07-08 when Productboard sunsets API V1. V2 has no equivalent note-comments endpoint as of 2026-05 (last confirmed via API changelog). No workaround available; the comment feature will be removed in v2.0.0 alongside the V1 client cleanup. Continue using only if comments are critical AND you have a contingency for sunset.",
+    "Add a comment to a Productboard note (feedback) via V2. Uses an undocumented Productboard endpoint that may change without notice. Comments are write-only: the API cannot list, read, edit or delete them. Requires notes:write (Contributors have it).",
     {
       noteId: z.string().describe("Note UUID"),
-      content: z.string().describe("Comment text"),
+      content: z
+        .string()
+        .describe(
+          "Comment body. Plain text (newlines kept), HTML (e.g. <strong>, <em>, <a>, <ul><li>) or Markdown (**bold**, _italic_, [link](url)) — all render in the Productboard UI."
+        ),
     },
     async ({ noteId, content }) => {
       try {
-        const response = await v1ApiRequest<{ data: { id: string } }>(
+        const response = await apiRequest<{ data: { id: string } }>(
           "POST",
           `/notes/${noteId}/comments`,
-          { content }
+          { data: { content } }
         );
-        return toolResult({
-          ...response,
-          apiVersion: "v1",
-          _warnings: [
-            "V1 API path used — V1 sunsets on 2026-07-08.",
-            "Productboard V2 has no note-comments endpoint as of 2026-05; there is no v2 fallback. If you rely on this tool, plan an alternative before 2026-07-08.",
-          ],
-        });
+        return toolResult({ id: response.data.id, noteId });
       } catch (error) {
-        return toolError(error);
+        return toolError(describeCommentError(error));
       }
     }
   );
 
-  // ── Hybrid search: v2 by default, v1 fallback only for fulltext / multi-tag-AND ──
+  // ── Search: V2 POST /notes/search (fulltext and multi-tag AND handled here) ──
 
   // Translate v1 `last` relative-window strings ("6m", "10d", "24h", "1h") to an
   // ISO-8601 absolute date suitable for v2 `updatedAt.from`. v1 `last` filters
@@ -454,6 +470,7 @@ export function registerNoteTools(server: McpServer) {
           );
           const page = resp.data ?? [];
           scanned += page.length;
+          if (page.length === 0) break; // empty page: stop even if links.next is present
           if (postFilter) {
             for (const n of page) if (matchesTagQuery(n, allTagsList, anyTagList)) matched.push(n);
           } else {
@@ -482,7 +499,7 @@ export function registerNoteTools(server: McpServer) {
         if (translatedLast && !updatedFrom) {
           warnings.push(
             `\`last\`='${last}' was translated to updatedFrom='${translatedLast}'. ` +
-              `Prefer passing updatedFrom directly — the V1-style 'last' parameter is being phased out.`
+              `Prefer passing updatedFrom directly.`
           );
         }
         if (postFilter && matched.length < maxItems && lastNext && scanned >= ALLTAGS_SCAN_CAP) {
@@ -554,7 +571,7 @@ export function registerNoteTools(server: McpServer) {
 
   server.tool(
     "get_note_v1",
-    "DEPRECATED: use get_note instead. Kept as an alias for backwards compatibility during the V1→V2 migration. Now calls v2 GET /notes/{id} (same as get_note). V1-only fields no longer available: followers[], embedded comments[], features[].importance. The v1 displayUrl is now exposed as links.html on the returned note. This tool will be removed in the next major release (v2.0.0-cleanup, after the V1 sunset on 2026-07-08).",
+    "DEPRECATED: use get_note instead. Kept as an alias for backwards compatibility during the V1→V2 migration. Now calls v2 GET /notes/{id} (same as get_note). V1-only fields no longer available: followers[], embedded comments[], features[].importance. The v1 displayUrl is now exposed as links.html on the returned note. Removed in 3.0.0.",
     {
       id: z.string().describe("Note UUID"),
     },
