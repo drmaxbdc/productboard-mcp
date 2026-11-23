@@ -1,8 +1,94 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { apiRequest, paginatedRequest, v1ApiRequest, v1PaginatedRequest } from "../api/client.js";
+import { apiRequest, paginatedRequest, v1ApiRequest } from "../api/client.js";
 import { toolResult, toolError } from "../utils.js";
-import type { Note, V1Note } from "../types.js";
+import type { Note } from "../types.js";
+
+/** Maximum notes scanned by search_notes when it has to post-filter on tags client-side. */
+export const ALLTAGS_SCAN_CAP = 2000;
+
+export interface NoteSearchArgs {
+  term?: string;
+  createdFrom?: string;
+  createdTo?: string;
+  updatedFrom?: string;
+  updatedTo?: string;
+  ownerEmail?: string;
+  tags?: string[];
+  archived?: boolean;
+  processed?: boolean;
+  source?: string;
+  companyId?: string;
+  featureId?: string;
+}
+
+/** Build the V2 POST /notes/search body. `tags` is an OR filter (V2 has no AND). */
+export function buildNoteSearchBody(args: NoteSearchArgs): {
+  data: { search?: { query: string }; filter: Record<string, any> };
+} {
+  const filter: Record<string, any> = {};
+  if (args.createdFrom || args.createdTo) {
+    filter.createdAt = {
+      ...(args.createdFrom ? { from: args.createdFrom } : {}),
+      ...(args.createdTo ? { to: args.createdTo } : {}),
+    };
+  }
+  if (args.updatedFrom || args.updatedTo) {
+    filter.updatedAt = {
+      ...(args.updatedFrom ? { from: args.updatedFrom } : {}),
+      ...(args.updatedTo ? { to: args.updatedTo } : {}),
+    };
+  }
+  const fields: Record<string, unknown> = {};
+  if (args.ownerEmail) fields.owner = [{ email: args.ownerEmail }];
+  if (args.tags?.length) fields.tag = args.tags.map((name) => ({ name }));
+  // Default archived=false unless caller explicitly opts in.
+  fields.archived = args.archived ?? false;
+  if (args.processed !== undefined) fields.processed = args.processed;
+  filter.fields = fields;
+
+  if (args.source) filter.metadata = { source: [{ system: args.source }] };
+
+  const relationships: Record<string, unknown> = {};
+  if (args.companyId) relationships.customer = [{ id: args.companyId }];
+  if (args.featureId) relationships.link = [{ id: args.featureId }];
+  if (Object.keys(relationships).length) filter.relationships = relationships;
+
+  return {
+    data: {
+      ...(args.term ? { search: { query: args.term } } : {}),
+      filter,
+    },
+  };
+}
+
+function noteTagNames(note: Note): Set<string> {
+  const tags = (note?.fields as { tags?: Array<{ name?: string }> } | undefined)?.tags;
+  const names = new Set<string>();
+  if (Array.isArray(tags)) {
+    for (const t of tags) if (typeof t?.name === "string") names.add(t.name.toLowerCase());
+  }
+  return names;
+}
+
+/** True when the note carries every tag in `tags` (case-insensitive name match). */
+export function hasAllTags(note: Note, tags: string[]): boolean {
+  const names = noteTagNames(note);
+  return tags.every((t) => names.has(t.toLowerCase()));
+}
+
+/** Client-side post-filter is needed only when V2's OR-only tag filter is not enough. */
+export function needsTagPostFilter(allTags: string[], anyTag: string[]): boolean {
+  return allTags.length >= 2 || (allTags.length >= 1 && anyTag.length >= 1);
+}
+
+/** All of `allTags` AND (no `anyTag` OR at least one of `anyTag`). */
+export function matchesTagQuery(note: Note, allTags: string[], anyTag: string[]): boolean {
+  if (!hasAllTags(note, allTags)) return false;
+  if (anyTag.length === 0) return true;
+  const names = noteTagNames(note);
+  return anyTag.some((t) => names.has(t.toLowerCase()));
+}
 
 export function registerNoteTools(server: McpServer) {
   server.tool(
@@ -309,9 +395,9 @@ export function registerNoteTools(server: McpServer) {
 
   server.tool(
     "search_notes",
-    "Search Productboard notes (insights). Routes to V2 POST /notes/search by default; falls back to V1 GET /notes only when term (fulltext) is set or allTags has 2+ values (V2 supports neither). The `last` relative time window (e.g. '6m', '10d') is translated to V2 updatedAt.from automatically, so `last` alone no longer forces V1. V1 fallback path will break on 2026-07-08 (V1 sunset). The response shape differs by path: V1 returns rich objects with top-level displayUrl, followers, features; V2 returns {id, type, links{self,html}, fields{...}, relationships{...}}. Check the apiVersion field in the result, or whether returned notes have top-level `displayUrl` (v1) vs `links.html` (v2). DEFAULT: hides archived notes — set archived=true to include.",
+    "Search Productboard notes (insights) via V2 POST /notes/search. Supports fulltext (term), date ranges, owner, source, tags, linked company/feature, archived and processed filters. Use list_notes instead when you only need plain pagination without search. The `last` relative time window (e.g. '6m', '10d') is translated to V2 updatedAt.from automatically. Response: {apiVersion: \"v2\", notes: [{id, type, links{self,html}, fields{...}, relationships{...}}], count, nextPageCursor}. DEFAULT: hides archived notes — set archived=true to include. Fulltext availability can be gated per workspace; API errors are passed through unchanged.",
     {
-      term: z.string().optional().describe("Fulltext search across note title and content. V1 ONLY — forces V1 fallback path (breaks 2026-07-08)."),
+      term: z.string().optional().describe("Fulltext search across feedback title and content (V2 `data.search.query`)."),
       last: z.string().optional().describe("Relative time window: '6m', '10d', '24h', '1h'. Translated to V2 updatedAt.from automatically. If you also pass updatedFrom, the explicit updatedFrom wins."),
       createdFrom: z.string().optional().describe("ISO 8601 date-time — notes created on/after"),
       createdTo: z.string().optional().describe("ISO 8601 date-time — notes created on/before"),
@@ -320,131 +406,88 @@ export function registerNoteTools(server: McpServer) {
       featureId: z.string().optional().describe("Notes linked to this feature UUID"),
       companyId: z.string().optional().describe("Notes linked to this company (user/company) UUID"),
       ownerEmail: z.string().optional().describe("Filter by owner email. Requires members:pii:read scope."),
-      source: z.string().optional().describe("Filter by source system (v1 source.origin / v2 metadata.source.system)"),
-      anyTag: z.array(z.string()).optional().describe("Notes matching ANY of these tags (OR logic, works in both V1 and V2)"),
-      allTags: z.array(z.string()).optional().describe("Notes matching ALL of these tags (AND logic). V1 ONLY when 2+ tags — V2 has only OR; multi-tag AND forces V1 fallback path (breaks 2026-07-08)."),
-      archived: z.boolean().optional().describe("Filter by archived status. Default: false (archived notes hidden). Only honored on V2 path; ignored on V1 fallback."),
-      processed: z.boolean().optional().describe("Filter by processed status. Only honored on V2 path; on V1 fallback use the underlying note state."),
+      source: z.string().optional().describe("Filter by source system (V2 metadata.source.system)"),
+      anyTag: z.array(z.string()).optional().describe("Notes matching ANY of these tags (OR logic)"),
+      allTags: z.array(z.string()).optional().describe("Notes matching ALL of these tags. AND logic, applied client-side over V2 OR results."),
+      archived: z.boolean().optional().describe("Filter by archived status. Default: false (archived notes hidden)."),
+      processed: z.boolean().optional().describe("Filter by processed status (true=processed, false=unprocessed). Default: both."),
       limit: z.number().min(1).max(2000).default(25).describe("Max results (default 25, max 2000)"),
-      pageCursor: z.string().optional().describe("Pagination cursor from previous response (path-specific — do not mix V1 and V2 cursors)"),
+      pageCursor: z.string().optional().describe("Pagination cursor from previous response"),
     },
     async ({ term, last, createdFrom, createdTo, updatedFrom, updatedTo, featureId, companyId, ownerEmail, source, anyTag, allTags, archived, processed, limit, pageCursor }) => {
       try {
         const translatedLast = last ? relativeWindowToIso(last) : null;
-        const anyTagN = anyTag?.length ?? 0;
-        const allTagsN = allTags?.length ?? 0;
-        // V1 fallback only when v2 truly cannot serve the query.
-        // `last` is no longer a fallback trigger if we successfully translated it.
-        // allTags+anyTag together (AND + OR in tags) is also v1-only — v2 tag filter is OR-only.
-        const useV1 =
-          !!term ||
-          (last && !translatedLast) ||
-          allTagsN > 1 ||
-          (allTagsN > 0 && anyTagN > 0);
+        const anyTagList = anyTag ?? [];
+        const allTagsList = allTags ?? [];
 
-        if (useV1) {
-          const url = new URL("https://api.productboard.com/notes");
-          if (term) url.searchParams.set("term", term);
-          if (last) url.searchParams.set("last", last);
-          if (createdFrom) url.searchParams.set("createdFrom", createdFrom);
-          if (createdTo) url.searchParams.set("createdTo", createdTo);
-          if (updatedFrom) url.searchParams.set("updatedFrom", updatedFrom);
-          if (updatedTo) url.searchParams.set("updatedTo", updatedTo);
-          if (featureId) url.searchParams.set("feature[id]", featureId);
-          if (companyId) url.searchParams.set("company[id]", companyId);
-          if (ownerEmail) url.searchParams.set("owner[email]", ownerEmail);
-          if (source) url.searchParams.set("source[origin]", source);
-          if (anyTag?.length) for (const t of anyTag) url.searchParams.append("anyTag", t);
-          if (allTags?.length) for (const t of allTags) url.searchParams.append("allTags", t);
-          if (pageCursor) url.searchParams.set("pageCursor", pageCursor);
+        // V2 tag filter is OR-only: request the union, then AND client-side when needed.
+        const body = buildNoteSearchBody({
+          term,
+          createdFrom,
+          createdTo,
+          // Use explicit updatedFrom if given; otherwise fall back to translated `last` window.
+          updatedFrom: updatedFrom ?? translatedLast ?? undefined,
+          updatedTo,
+          ownerEmail,
+          tags: [...anyTagList, ...allTagsList],
+          archived,
+          processed,
+          source,
+          companyId,
+          featureId,
+        });
+        const postFilter = needsTagPostFilter(allTagsList, anyTagList);
 
-          const result = await v1PaginatedRequest<V1Note>(url.toString(), undefined, limit);
-          const v1Warnings: string[] = [
-            "V1 API path used — V1 sunsets on 2026-07-08.",
-          ];
-          if (term) v1Warnings.push("Fulltext `term` is V1-only; V2 has no equivalent yet.");
-          if (allTagsN > 1) v1Warnings.push("Multi-tag `allTags` (AND logic) is V1-only; V2 supports OR only.");
-          if (allTagsN > 0 && anyTagN > 0) v1Warnings.push("Combining `allTags` and `anyTag` (AND + OR) is V1-only; V2's tag filter is OR-only.");
-          if (last && !relativeWindowToIso(last)) {
-            v1Warnings.push(`\`last\` value '${last}' did not match the expected format (e.g. '6m', '10d'); pass updatedFrom directly to stay on V2.`);
-          }
-          return toolResult({
-            apiVersion: "v1",
-            notes: result.data,
-            count: result.data.length,
-            totalResults: result.totalResults,
-            nextPageCursor: result.nextPageCursor,
-            _warnings: v1Warnings,
-          });
-        }
-
-        // V2 path — POST /notes/search with structured filter
-        const filter: Record<string, unknown> = {};
-        if (createdFrom || createdTo) {
-          filter.createdAt = {
-            ...(createdFrom ? { from: createdFrom } : {}),
-            ...(createdTo ? { to: createdTo } : {}),
-          };
-        }
-        // Use explicit updatedFrom if given; otherwise fall back to translated `last` window.
-        const effectiveUpdatedFrom = updatedFrom ?? translatedLast ?? undefined;
-        if (effectiveUpdatedFrom || updatedTo) {
-          filter.updatedAt = {
-            ...(effectiveUpdatedFrom ? { from: effectiveUpdatedFrom } : {}),
-            ...(updatedTo ? { to: updatedTo } : {}),
-          };
-        }
-        const fields: Record<string, unknown> = {};
-        if (ownerEmail) fields.owner = [{ email: ownerEmail }];
-        // anyTag and single-element allTags both map to OR tag filter in v2
-        const tags = [...(anyTag ?? []), ...(allTags ?? [])];
-        if (tags.length) fields.tag = tags.map((name) => ({ name }));
-        // Default archived=false unless caller explicitly opts in.
-        fields.archived = archived ?? false;
-        if (processed !== undefined) fields.processed = processed;
-        if (Object.keys(fields).length) filter.fields = fields;
-
-        if (source) filter.metadata = { source: [{ system: source }] };
-
-        const relationships: Record<string, unknown> = {};
-        if (companyId) relationships.customer = [{ id: companyId }];
-        if (featureId) relationships.link = [{ id: featureId }];
-        if (Object.keys(relationships).length) filter.relationships = relationships;
-
-        const body = { data: { filter } };
-
-        // Auto-paginate v2 POST /notes/search up to `limit`
+        // Auto-paginate v2 POST /notes/search until `limit` matches (or the scan cap when post-filtering).
         const maxItems = limit;
-        const allItems: Note[] = [];
+        const matched: Note[] = [];
+        let scanned = 0;
         let currentPath: string =
           "/notes/search" + (pageCursor ? `?pageCursor=${encodeURIComponent(pageCursor)}` : "");
         let lastNext: string | undefined;
 
-        while (allItems.length < maxItems) {
+        while (matched.length < maxItems) {
           const resp = await apiRequest<{ data: Note[]; links?: { next?: string } }>(
             "POST",
             currentPath,
             body
           );
-          if (resp.data?.length) allItems.push(...resp.data);
+          const page = resp.data ?? [];
+          scanned += page.length;
+          if (postFilter) {
+            for (const n of page) if (matchesTagQuery(n, allTagsList, anyTagList)) matched.push(n);
+          } else {
+            matched.push(...page);
+          }
           lastNext = resp.links?.next;
-          if (!lastNext || allItems.length >= maxItems) break;
+          if (!lastNext || matched.length >= maxItems) break;
+          if (postFilter && scanned >= ALLTAGS_SCAN_CAP) break;
           currentPath = lastNext;
         }
 
-        const trimmed = allItems.slice(0, maxItems);
+        const trimmed = matched.slice(0, maxItems);
         let nextCursor: string | undefined;
-        if (lastNext && allItems.length >= maxItems) {
+        if (lastNext && matched.length >= maxItems) {
           try {
             nextCursor = new URL(lastNext).searchParams.get("pageCursor") ?? undefined;
           } catch { /* ignore */ }
         }
 
-        const v2Warnings: string[] = [];
+        const warnings: string[] = [];
+        if (last && !translatedLast) {
+          warnings.push(
+            `\`last\` value '${last}' did not match the expected format (e.g. '6m', '10d', '24h') and was ignored; pass updatedFrom directly.`
+          );
+        }
         if (translatedLast && !updatedFrom) {
-          v2Warnings.push(
+          warnings.push(
             `\`last\`='${last}' was translated to updatedFrom='${translatedLast}'. ` +
-              `Prefer passing updatedFrom directly — the V1-style 'last' parameter is being phased out and goes away when V1 sunsets on 2026-07-08.`
+              `Prefer passing updatedFrom directly — the V1-style 'last' parameter is being phased out.`
+          );
+        }
+        if (postFilter && matched.length < maxItems && lastNext && scanned >= ALLTAGS_SCAN_CAP) {
+          warnings.push(
+            `Scanned ${ALLTAGS_SCAN_CAP} notes for allTags matches; narrow the query (dates, owner) for complete results.`
           );
         }
 
@@ -453,7 +496,7 @@ export function registerNoteTools(server: McpServer) {
           notes: trimmed,
           count: trimmed.length,
           nextPageCursor: nextCursor,
-          ...(v2Warnings.length ? { _warnings: v2Warnings } : {}),
+          ...(warnings.length ? { _warnings: warnings } : {}),
         });
       } catch (error) {
         return toolError(error);
