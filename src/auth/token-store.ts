@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -74,20 +75,32 @@ export async function readTokens(): Promise<TokenFile | null> {
 }
 
 /**
- * Atomic write: stage to tokens.json.tmp with 0600 perms, then rename().
- * POSIX rename is atomic — concurrent readers see either the old file or the new, never partial.
+ * Atomically replace `path` with `data` as JSON: stage to a tmp file unique to this
+ * write (pid + random suffix, so concurrent writers never share one) with 0600 perms,
+ * then rename(). POSIX rename is atomic — concurrent readers see either the old file
+ * or the new, never partial. On failure the tmp file is removed best-effort and the
+ * original error is rethrown for the caller to wrap.
  */
-export async function writeTokensAtomic(tokens: TokenFile): Promise<void> {
-  const path = getTokenPath();
-  const tmpPath = `${path}.tmp`;
+export async function writeJsonAtomic(path: string, data: unknown): Promise<void> {
+  const tmpPath = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await fs.writeFile(tmpPath, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
     await fs.rename(tmpPath, path);
   } catch (err: unknown) {
-    // Best-effort cleanup of the staged tmp file; ignore failures since the
-    // original error is more important and the tmp file may not exist.
+    // Best-effort cleanup; the original error is more important and the tmp file
+    // may not exist.
     try { await fs.unlink(tmpPath); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+/** Atomically persist tokens.json with 0600 perms (see writeJsonAtomic). */
+export async function writeTokensAtomic(tokens: TokenFile): Promise<void> {
+  const path = getTokenPath();
+  try {
+    await writeJsonAtomic(path, tokens);
+  } catch (err: unknown) {
     const e = err as Error;
     throw createAuthError(
       "filesystem",
