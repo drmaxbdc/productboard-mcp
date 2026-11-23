@@ -64,9 +64,11 @@ export function describeMissingScope(
   restart: { wouldUpgradeRequest?: boolean; fixedScopes?: boolean } = {}
 ): string {
   if (mode === "pat") {
+    // PATs are not scope-limited: a missing scope means the owner's role or
+    // workspace does not allow it, so a new PAT would not help.
     return (
-      `Productboard rejected the request: your personal access token lacks the required scope ${scope}. ` +
-      `Create a new personal access token that includes ${scope}, or switch to OAuth by unsetting PRODUCTBOARD_ACCESS_TOKEN and restarting this MCP server.` +
+      `Productboard denied ${scope} for this personal access token. ` +
+      `PAT access follows the token owner's role; ask a workspace admin, or switch to OAuth.` +
       setupHint()
     );
   }

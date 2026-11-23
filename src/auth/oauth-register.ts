@@ -215,15 +215,17 @@ export async function registerClient(opts: RegisterOptions): Promise<Registratio
     }
 
     if (response.status === 404) {
-      // Productboard's documented Dynamic Client Registration endpoint is
-      // currently unwired upstream. Walk the user through manual registration.
+      // Dynamic Client Registration on app.productboard.com returns 404. PB's DCR
+      // on mcp.productboard.com works, but its tokens are not accepted by the REST
+      // API. Walk the user through manual registration.
       let rawBody = "";
       try { rawBody = await response.text(); } catch { /* ignore */ }
       throw createAuthError(
         "config_invalid",
-        `Productboard's Dynamic Client Registration endpoint returned HTTP 404 ` +
-          `(POST ${REGISTRATION_URL}). The endpoint is documented but appears ` +
-          `to be currently unavailable in production.\n\n` +
+        `Productboard's Dynamic Client Registration on app.productboard.com ` +
+          `returned HTTP 404 (POST ${REGISTRATION_URL}). Productboard's Dynamic ` +
+          `Client Registration on mcp.productboard.com works, but the tokens it ` +
+          `issues are not accepted by the REST API, so it cannot be used here.\n\n` +
           `Workaround: register your OAuth app manually and provide both the ` +
           `client_id and client_secret via env vars.\n\n` +
           `Manual registration steps:\n` +

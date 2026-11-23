@@ -52,6 +52,7 @@ test("describeMissingScope: PAT mode blames the personal access token", () => {
   const msg = describeMissingScope("teams:read", "pat", "unknown");
   assert.match(msg, /personal access token/i);
   assert.match(msg, /teams:read/);
+  assert.match(msg, /follows the token owner's role/);
 });
 
 test("describeMissingScope: unknown OAuth role says the role could not be determined", () => {
