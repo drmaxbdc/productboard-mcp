@@ -10,7 +10,7 @@ export function registerMemberTools(server: McpServer) {
     "List Productboard workspace members. Optionally filter by role.",
     {
       role: z
-        .enum(["admin", "maker", "contributor"])
+        .enum(["admin", "maker", "contributor", "viewer"])
         .optional()
         .describe("Filter by member role"),
       limit: z
