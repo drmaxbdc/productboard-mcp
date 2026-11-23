@@ -5,9 +5,6 @@
 
 export type AuthMode = "auto" | "oauth" | "pat";
 
-/** @deprecated Replaced by targetScopes(); removed in the next task. */
-export type ScopePreset = "read" | "readwrite" | "full";
-
 /** Productboard workspace role, as carried in the access token's `role` claim. */
 export type PbRole = "admin" | "maker" | "contributor" | "viewer" | "unknown";
 
@@ -144,34 +141,6 @@ export function decodeTokenRole(accessToken: string): PbRole {
     return "unknown";
   }
 }
-
-/** @deprecated Replaced by targetScopes(); removed in the next task. */
-export const SCOPE_PRESETS: Record<ScopePreset, readonly string[]> = {
-  read: [
-    "entities:read",
-    "notes:read",
-    "analytics:read",
-    "members_pii:read",
-  ],
-  readwrite: [
-    "entities:read",
-    "entities:write",
-    "notes:read",
-    "notes:write",
-    "analytics:read",
-    "members_pii:read",
-  ],
-  full: [
-    "entities:read",
-    "entities:write",
-    "entities:delete",
-    "notes:read",
-    "notes:write",
-    "notes:delete",
-    "analytics:read",
-    "members_pii:read",
-  ],
-} as const;
 
 export const PRODUCTBOARD_OAUTH_ISSUER = "https://app.productboard.com";
 export const PRODUCTBOARD_OAUTH_AUTHORIZE_URL = `${PRODUCTBOARD_OAUTH_ISSUER}/oauth2/authorize`;
