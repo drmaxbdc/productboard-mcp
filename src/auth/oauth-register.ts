@@ -241,9 +241,10 @@ export async function registerClient(opts: RegisterOptions): Promise<Registratio
           `http://127.0.0.1:${opts.callbackPort}/callback (matches the MCP's ` +
           `callback port; if you set PRODUCTBOARD_OAUTH_CALLBACK_PORT to a ` +
           `different value, use that port instead).\n` +
-          `  3. Pick the V2 scopes your team needs (all 8 for full functionality: ` +
-          `entities:read/write/delete, notes:read/write/delete, analytics:read, ` +
-          `members_pii:read). Leave V1 scopes empty.\n` +
+          `  3. Enable the V2 scopes this server requests: entities:read, ` +
+          `entities:write, entities:delete, notes:read, notes:write, ` +
+          `notes:delete, analytics:read, members:read, members:pii:read, ` +
+          `teams:read.\n` +
           `  4. After submission, copy the issued client_id AND client_secret. ` +
           `(PB's admin UI issues both for every manual registration — it does ` +
           `not offer a "Public Client" / PKCE-only option.) Export them:\n` +

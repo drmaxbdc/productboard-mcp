@@ -5,6 +5,44 @@ All notable changes to `@drmaxbdc/productboard-mcp` are documented here.
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] — 2026-11-23
+
+Makes sign-in role-aware, so Contributors can use the server, and moves the last tools off the retired Productboard API v1. Verified against a production workspace. No tool was removed or renamed.
+
+### Fixed
+- Contributors can sign in. Previously the consent step requested scopes a Contributor cannot hold, so authorization failed.
+- `list_members` and `get_member` work in OAuth mode. They need `members:read`, which was never requested; the old `members_pii:read` scope is replaced by `members:read`, `members:pii:read` and `teams:read`.
+- `search_notes` fulltext (`term`) and multi-tag AND (`allTags`) no longer call the retired v1 API (HTTP 410). `term` maps to the v2 fulltext search. `allTags` is applied client-side over the v2 OR results, scanning at most 2000 notes and returning a warning when the cap is hit before `limit` matches are found. The response keeps `apiVersion` (always `"v2"` now).
+- `add_note_comment` works again. It uses the undocumented v2 endpoint `POST /v2/notes/{id}/comments`, which needs `notes:write` (available to Contributors).
+- A 403 `access.missing_scope` error now names the missing scope and says whether restarting the MCP server (re-authorization) can fix it, whether the user's Productboard role does not allow it, or whether a personal access token lacks it.
+
+### Changed
+- OAuth sign-in is role-aware. The first approval requests a baseline set; the role is read from the access token, and makers and admins are sent to a second approval for their full set. Roles map to scopes as follows (`entities:delete` and `notes:delete` are added only when "Allow delete operations" is ticked, for makers and admins):
+
+  | Role | Scopes |
+  | --- | --- |
+  | Admin | baseline + `entities:write` + `analytics:read` (+ delete scopes) |
+  | Maker | baseline + `entities:write` (+ delete scopes) |
+  | Contributor | baseline |
+
+  Baseline: `entities:read`, `notes:read`, `notes:write`, `members:read`, `members:pii:read`, `teams:read`.
+- The consent page is a single form with an "Allow delete operations (makers and admins only)" checkbox, replacing the read / read-write / full presets.
+- `analytics:read` (used by `get_member_activities`) is requested for admins only.
+- Makers and admins approve twice on first sign-in (baseline, then full set).
+- Existing OAuth installs whose stored scopes lack their role's scopes are upgraded automatically at server start with one browser approval, at most once every 7 days. The current token keeps working until the upgrade is approved.
+- `PRODUCTBOARD_OAUTH_SCOPES` is unchanged: when set, it fixes the requested scopes and skips all role detection and upgrades.
+- `list_members` accepts `role: "viewer"` as a filter value.
+- The manual OAuth app registration hint lists the scopes this server requests.
+
+### Removed
+- The internal v1 HTTP client and its helpers. No tool was removed; `get_note_v1` remains as a deprecated alias of `get_note` and is removed in 3.0.0.
+
+### Known limitations
+- Productboard viewers are not supported: the API does not let a viewer read feedback, and sign-in reports this instead of requesting scopes.
+- Comments are write-only. `add_note_comment` can post a comment (plain text, HTML or Markdown render in the Productboard UI) but there is no endpoint to read comments back.
+- `add_note_comment` relies on an undocumented endpoint that Productboard may change without notice.
+- Productboard's Dynamic Client Registration on `app.productboard.com` (`POST /oauth2/register`) still returns HTTP 404. A working registration endpoint exists on `mcp.productboard.com`, but the tokens it issues are rejected by the REST API, so it cannot be used here; register an OAuth app manually (see the README).
+
 ## [2.1.1] — 2026-09-04
 
 Patch release for two packaging defects shipped in 2.1.0. No behaviour changes.
