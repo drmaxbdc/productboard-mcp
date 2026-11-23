@@ -142,9 +142,19 @@ function resolveFixedScopes(): string[] | undefined {
   return raw.split(/[\s,]+/).filter(Boolean);
 }
 
+/** Legacy scope names that have a granular replacement; never re-requested on upgrade. */
+const REPLACED_LEGACY_SCOPES: readonly string[] = ["members_pii:read"];
+
 /**
  * Decide whether stored tokens should get one background scope upgrade at startup.
- * Returns the role's target scopes when some are missing, or null when:
+ * Returns the scopes to request when some of the role's target is missing: the
+ * target first, then every other scope already granted (minus legacy names that
+ * have a replacement), so an upgrade never narrows an existing grant — a working
+ * 2.1.x maker token with `analytics:read` proves the maker may hold it. "Missing"
+ * is computed against the target only, so extra grants never trigger a prompt.
+ * Granted `:delete` scopes are not carried over when `allowDelete` is explicitly
+ * false (delete scopes are requested only with the user's opt-in).
+ * Returns null when:
  *   - PRODUCTBOARD_OAUTH_SCOPES is set (fixed scopes always win),
  *   - the role is contributor, unknown or viewer (nothing more can be requested),
  *   - an upgrade was attempted within UPGRADE_RETRY_MS,
@@ -168,7 +178,18 @@ export function shouldAttemptUpgrade(
   }
   const allowDelete = t.allowDelete ?? t.scope.includes(":delete");
   const target = targetScopes(role, { allowDelete });
-  return missingScopes(t.scope, target).length > 0 ? target : null;
+  if (missingScopes(t.scope, target).length === 0) return null;
+  // Delete scopes are only requested with the user's opt-in, even when granted before.
+  const extras = t.scope
+    .split(/\s+/)
+    .filter(
+      (s) =>
+        s &&
+        !target.includes(s) &&
+        !REPLACED_LEGACY_SCOPES.includes(s) &&
+        (allowDelete || !s.endsWith(":delete"))
+    );
+  return [...target, ...new Set(extras)];
 }
 
 /**

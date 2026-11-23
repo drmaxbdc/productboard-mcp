@@ -45,9 +45,9 @@ The MCP requests only the scopes your Productboard role is allowed to hold. Prod
 
 Baseline: `entities:read`, `notes:read`, `notes:write`, `members:read`, `members:pii:read`, `teams:read`.
 
-- `analytics:read` (the `get_member_activities` tool) is requested for admins only. A Contributor or Maker calling it gets an error explaining that their role does not allow it.
+- `analytics:read` (the `get_member_activities` tool) is requested for admins only. It is not requested for makers by default (unverified whether the maker role may hold it); existing grants are kept on upgrade, so a maker whose earlier token held it keeps it. A Contributor, or a Maker without the scope, gets an error explaining that their role does not allow it.
 - **Viewers are not supported.** Productboard's API does not let the viewer role read feedback, so sign-in stops with a clear message instead of waiting for a consent that cannot succeed.
-- **Existing installs are upgraded automatically.** If a stored token from an earlier version lacks the scopes for your role, the MCP opens one browser approval at startup, at most once every 7 days. The current token keeps working in the meantime, and you can ignore or close the page.
+- **Existing installs are upgraded automatically.** If a stored token from an earlier version lacks the scopes for your role, the MCP opens one browser approval at startup, at most once every 7 days. The upgrade keeps every scope already granted (except the replaced `members_pii:read`), so it never narrows your access. The current token keeps working in the meantime, and you can ignore or close the page.
 - **Fixed scopes.** Setting `PRODUCTBOARD_OAUTH_SCOPES` pins the requested scopes and skips all role detection and upgrades.
 
 Each MCP installation needs an OAuth `client_id` to drive the flow. Three sources, checked in this order:
@@ -166,7 +166,7 @@ PATs are not limited by OAuth scopes; they act with the permissions of the user 
 Both need `members:read`, which every supported role is granted.
 
 ### Analytics
-- `get_member_activities` — member activity metrics. Needs `analytics:read`, which only admins can hold.
+- `get_member_activities` — member activity metrics. Needs `analytics:read`, which is requested for admins only (not requested for makers by default; existing grants are kept on upgrade).
 
 ## License
 
