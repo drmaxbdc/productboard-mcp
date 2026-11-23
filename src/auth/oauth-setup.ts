@@ -60,6 +60,24 @@ export function planNextStep(granted: TokenFile, allowDelete: boolean): string[]
   return missingScopes(granted.scope, target).length > 0 ? target : null;
 }
 
+/**
+ * Decide what a local `/callback` request means for the pending step:
+ *   - "code":   carries the current step's state and a code → exchange it,
+ *   - "error":  carries the current step's state and a Productboard `error` → end the step,
+ *   - "ignore": no state, a state of no pending step (e.g. a stale step-1 link during
+ *               step 2), or no code → answer 400 and keep waiting.
+ * Pure.
+ */
+export function classifyCallback(
+  params: URLSearchParams,
+  currentState: string
+): "code" | "error" | "ignore" {
+  const state = params.get("state");
+  if (!state || state !== currentState) return "ignore";
+  if (params.get("error")) return "error";
+  return params.get("code") ? "code" : "ignore";
+}
+
 /** One authorization round trip to Productboard, with its own PKCE verifier and state. */
 interface AuthStep {
   scopes: string[];
@@ -397,8 +415,24 @@ async function handleCallback(
     return;
   }
 
-  const error = url.searchParams.get("error");
-  if (error) {
+  const action = classifyCallback(url.searchParams, ctx.step.state);
+  if (action === "ignore") {
+    // Not a response to the pending step (stale tab, replayed link, stray request).
+    // Never exchanged and never fatal: the flow keeps waiting for the real callback.
+    res.statusCode = 400;
+    res.setHeader("Content-Type", "text/plain");
+    res.end(
+      "This link does not match the pending Productboard authorization and was ignored. " +
+        "Finish the sign-in in the most recent Productboard tab, or return to your MCP client."
+    );
+    process.stderr.write(
+      `[productboard-mcp] Ignored an OAuth callback that does not match the pending authorization step.\n`
+    );
+    return;
+  }
+
+  if (action === "error") {
+    const error = url.searchParams.get("error")!;
     const description = url.searchParams.get("error_description") ?? "(no description)";
     sendHtml(
       res,
@@ -420,31 +454,7 @@ async function handleCallback(
     return;
   }
 
-  const code = url.searchParams.get("code");
-  const state = url.searchParams.get("state");
-
-  if (!code || !state) {
-    res.statusCode = 400;
-    res.end("Missing code or state in callback.");
-    failStep(ctx, createAuthError("expired", "Callback missing code or state", "restart_mcp"));
-    return;
-  }
-
-  // Only the current step's state is accepted; a reused step-1 state during step 2
-  // is rejected like any other mismatch. The code is never exchanged.
-  if (state !== ctx.step.state) {
-    res.statusCode = 400;
-    res.end("Authorization state mismatch — possible CSRF. Aborting.");
-    failStep(
-      ctx,
-      createAuthError(
-        "expired",
-        "OAuth state nonce did not match — possible CSRF attempt. Restart MCP to retry.",
-        "restart_mcp"
-      )
-    );
-    return;
-  }
+  const code = url.searchParams.get("code")!;
 
   // Exchange code for tokens. client_secret is included when present (Confidential
   // Client, the only kind PB's admin UI issues). For true Public Clients (PKCE-only,
