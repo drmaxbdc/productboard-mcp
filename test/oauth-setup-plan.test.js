@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BASELINE_SCOPES, targetScopes } from "../build/auth/types.js";
-import { planNextStep } from "../build/auth/oauth-setup.js";
+import { classifyCallback, planNextStep } from "../build/auth/oauth-setup.js";
 
 function fakeJwt(payload) {
   const seg = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -55,4 +55,25 @@ test("planNextStep: maker with baseline and delete allowed asks for the delete s
   assert.deepEqual(next, targetScopes("maker", { allowDelete: true }));
   assert.ok(next.includes("notes:delete"));
   assert.ok(!next.includes("analytics:read"));
+});
+
+test("classifyCallback: code with the current step's state is exchanged", () => {
+  assert.equal(classifyCallback(new URLSearchParams({ code: "c", state: "s2" }), "s2"), "code");
+});
+
+test("classifyCallback: error with the current step's state ends the step", () => {
+  assert.equal(
+    classifyCallback(new URLSearchParams({ error: "access_denied", state: "s2" }), "s2"),
+    "error"
+  );
+});
+
+test("classifyCallback: unknown or stale state, or missing code/state, is ignored", () => {
+  // Stale step-1 state replayed during step 2.
+  assert.equal(classifyCallback(new URLSearchParams({ code: "c", state: "s1" }), "s2"), "ignore");
+  assert.equal(classifyCallback(new URLSearchParams({ code: "c" }), "s2"), "ignore");
+  assert.equal(classifyCallback(new URLSearchParams({ state: "s2" }), "s2"), "ignore");
+  assert.equal(classifyCallback(new URLSearchParams(), "s2"), "ignore");
+  assert.equal(classifyCallback(new URLSearchParams({ error: "access_denied", state: "s1" }), "s2"), "ignore");
+  assert.equal(classifyCallback(new URLSearchParams({ error: "access_denied" }), "s2"), "ignore");
 });
