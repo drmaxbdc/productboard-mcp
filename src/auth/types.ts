@@ -5,7 +5,11 @@
 
 export type AuthMode = "auto" | "oauth" | "pat";
 
+/** @deprecated Replaced by targetScopes(); removed in the next task. */
 export type ScopePreset = "read" | "readwrite" | "full";
+
+/** Productboard workspace role, as carried in the access token's `role` claim. */
+export type PbRole = "admin" | "maker" | "contributor" | "viewer" | "unknown";
 
 /** Persisted to disk at tokens.json. Bump schemaVersion if the shape changes. */
 export interface TokenFile {
@@ -19,6 +23,10 @@ export interface TokenFile {
   scope: string;                 // space-separated scopes granted
   clientId: string;              // the OAuth client_id used; invalidates on mismatch
   issuer: string;                // "https://app.productboard.com"
+  // Optional fields added in 2.2.0; schemaVersion stays 1 (readers ignore unknown fields).
+  role?: PbRole;                 // role decoded from the access token at authorize time
+  allowDelete?: boolean;         // user ticked "Allow delete operations"
+  lastUpgradeAttemptAt?: string; // ISO-8601; throttles scope-upgrade prompts
 }
 
 export type AuthErrorKind =
@@ -79,7 +87,65 @@ export interface AuthResolution {
   handleUnauthorized(): Promise<string | null>;
 }
 
-/** Productboard's eight OAuth scopes mapped to our three presets. */
+/** Scopes every non-viewer role can hold. */
+export const BASELINE_SCOPES: readonly string[] = [
+  "entities:read",
+  "notes:read",
+  "notes:write",
+  "members:read",
+  "members:pii:read",
+  "teams:read",
+];
+
+/** Minimum wait between scope-upgrade browser prompts for an existing token (7 days). */
+export const UPGRADE_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Scopes to request for a given role. Productboard rejects authorization when an
+ * app asks for scopes the user's role cannot hold, so the request is trimmed by role.
+ * Viewers are unsupported and get an empty set.
+ */
+export function targetScopes(role: PbRole, opts: { allowDelete: boolean }): string[] {
+  if (role === "viewer") return [];
+  const scopes = [...BASELINE_SCOPES];
+  if (role === "admin" || role === "maker") {
+    scopes.push("entities:write");
+    if (role === "admin") scopes.push("analytics:read");
+    if (opts.allowDelete) scopes.push("entities:delete", "notes:delete");
+  }
+  return scopes;
+}
+
+/** Scopes in `target` that are absent from the space-separated `granted` string. */
+export function missingScopes(granted: string, target: readonly string[]): string[] {
+  const have = new Set(granted.split(/\s+/).filter(Boolean));
+  return target.filter((s) => !have.has(s));
+}
+
+const KNOWN_ROLES: readonly PbRole[] = ["admin", "maker", "contributor", "viewer"];
+
+/**
+ * Read the `role` claim from a JWT access token without verifying the signature.
+ * The role is a UX hint only (it picks which scopes to request); Productboard
+ * enforces actual permissions. Anything unparseable or unexpected yields "unknown".
+ * Never logs the token or its payload.
+ */
+export function decodeTokenRole(accessToken: string): PbRole {
+  try {
+    const parts = accessToken.split(".");
+    if (parts.length !== 3) return "unknown";
+    const payload: unknown = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    if (typeof payload !== "object" || payload === null) return "unknown";
+    const role = (payload as { role?: unknown }).role;
+    return typeof role === "string" && (KNOWN_ROLES as readonly string[]).includes(role)
+      ? (role as PbRole)
+      : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** @deprecated Replaced by targetScopes(); removed in the next task. */
 export const SCOPE_PRESETS: Record<ScopePreset, readonly string[]> = {
   read: [
     "entities:read",
