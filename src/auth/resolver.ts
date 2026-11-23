@@ -184,7 +184,7 @@ function makeOauthResolution(): AuthResolution {
 
   let clientId: string | null = null;  // resolved inside the IIFE
   let tokens: TokenFile | null = null;
-  let setupPromise: Promise<TokenFile> | null = null;
+  let setupPromise: Promise<TokenFile | null> | null = null;
   let setupError: AuthError | null = null;
 
   // Synchronously schedule the load-or-setup work. We don't await here so

@@ -3,16 +3,18 @@ import { createServer, type Server, type IncomingMessage, type ServerResponse } 
 import { spawn } from "node:child_process";
 import { writeTokensAtomic } from "./token-store.js";
 import {
+  BASELINE_SCOPES,
   createAuthError,
+  decodeTokenRole,
   DEFAULT_CALLBACK_PORT,
   describeTokenExchangeFailure,
+  missingScopes,
   PRODUCTBOARD_OAUTH_AUTHORIZE_URL,
   PRODUCTBOARD_OAUTH_ISSUER,
   PRODUCTBOARD_OAUTH_TOKEN_URL,
-  SCOPE_PRESETS,
   SETUP_TIMEOUT_MS,
+  targetScopes,
   type AuthError,
-  type ScopePreset,
   type TokenFile,
 } from "./types.js";
 
@@ -27,52 +29,137 @@ export interface SetupOptions {
   clientSecret?: string;
   callbackPort?: number;
   /**
-   * If provided, the chooser page is skipped and these scopes are requested verbatim.
-   * Sourced from PRODUCTBOARD_OAUTH_SCOPES env var (space-separated).
+   * If provided, the consent page is skipped and these scopes are requested verbatim.
+   * Sourced from PRODUCTBOARD_OAUTH_SCOPES env var (space-separated). Disables the
+   * role-based second authorization step.
    */
   fixedScopes?: string[];
   timeoutMs?: number;
+  /** Initial state of the "Allow delete operations" checkbox on the consent page. */
+  allowDeleteDefault?: boolean;
+  /** Called after every successful token persist (each authorization step). */
+  onTokens?: (t: TokenFile) => void;
+  /**
+   * Scope-upgrade mode for an existing session: skips the consent page and the
+   * baseline step and opens Productboard with exactly these scopes. Never rejects:
+   * a timeout or failure resolves with `null`.
+   */
+  upgradeOnly?: { scopes: string[] };
 }
 
 /**
- * Run the full first-run OAuth setup flow: bind a local listener, open the user's
- * browser to the scope chooser (or directly to PB if scopes are pre-configured),
- * exchange the returned code for tokens, persist them, return them.
- *
- * Throws AuthError if the flow cannot complete.
+ * Decide whether a second authorization is needed after `granted` was issued.
+ * Returns the role's full target scope list when some of it is missing, or null
+ * when nothing more can be requested (contributor, unknown or viewer role, or the
+ * target is already granted). Pure.
  */
-export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile> {
+export function planNextStep(granted: TokenFile, allowDelete: boolean): string[] | null {
+  const role = decodeTokenRole(granted.accessToken);
+  if (role !== "admin" && role !== "maker") return null;
+  const target = targetScopes(role, { allowDelete });
+  return missingScopes(granted.scope, target).length > 0 ? target : null;
+}
+
+/** One authorization round trip to Productboard, with its own PKCE verifier and state. */
+interface AuthStep {
+  scopes: string[];
+  codeVerifier: string;
+  codeChallenge: string;
+  state: string;
+}
+
+function createStep(scopes: readonly string[]): AuthStep {
+  const codeVerifier = generatePkceVerifier();
+  return {
+    scopes: [...scopes],
+    codeVerifier,
+    codeChallenge: base64UrlSha256(codeVerifier),
+    state: randomBytes(24).toString("base64url"),
+  };
+}
+
+/**
+ * interactive: consent page → baseline step → optional role step.
+ * fixed:       PRODUCTBOARD_OAUTH_SCOPES verbatim, single step.
+ * upgrade:     upgradeOnly.scopes, single step, never rejects.
+ */
+type FlowMode = "interactive" | "fixed" | "upgrade";
+
+/**
+ * Run the OAuth setup flow: bind a local listener, open the user's browser to the
+ * consent page (or directly to PB in fixed/upgrade mode), exchange each returned
+ * code for tokens, persist them, return the final tokens.
+ *
+ * In interactive mode the first authorization requests BASELINE_SCOPES (which
+ * every supported role may hold). If the token's role is maker or admin, the
+ * callback immediately redirects to a second authorization for the role's full
+ * scopes. Step-1 tokens are persisted and reported via onTokens before step 2
+ * starts, so an abandoned step 2 still leaves a working session; the flow then
+ * resolves with the step-1 tokens on timeout.
+ *
+ * Throws AuthError if the flow cannot complete (except in upgrade mode, which
+ * resolves null instead).
+ */
+export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile | null> {
   const port = opts.callbackPort ?? DEFAULT_CALLBACK_PORT;
   const timeoutMs = opts.timeoutMs ?? SETUP_TIMEOUT_MS;
-  const fixedScopes = opts.fixedScopes;
-
-  const codeVerifier = generatePkceVerifier();
-  const codeChallenge = base64UrlSha256(codeVerifier);
-  const state = randomBytes(24).toString("base64url");
   const redirectUri = `http://127.0.0.1:${port}/callback`;
 
-  // Build a promise that resolves with the TokenFile or rejects with AuthError.
-  // The HTTP listener fulfills/rejects this promise from its request handlers.
-  let resolveFlow!: (tokens: TokenFile) => void;
+  const mode: FlowMode = opts.upgradeOnly ? "upgrade" : opts.fixedScopes ? "fixed" : "interactive";
+  const firstScopes =
+    mode === "upgrade"
+      ? opts.upgradeOnly!.scopes
+      : mode === "fixed"
+        ? opts.fixedScopes!
+        : BASELINE_SCOPES;
+
+  // Build a promise that resolves with the TokenFile (or null) or rejects with AuthError.
+  // The HTTP listener and the timeout settle it through ctx.succeed / ctx.fail.
+  let resolveFlow!: (tokens: TokenFile | null) => void;
   let rejectFlow!: (err: AuthError) => void;
-  const flowPromise = new Promise<TokenFile>((resolve, reject) => {
+  const flowPromise = new Promise<TokenFile | null>((resolve, reject) => {
     resolveFlow = resolve;
     rejectFlow = reject;
   });
 
-  const server: Server = createServer((req, res) =>
-    handleRequest(req, res, {
-      clientId: opts.clientId,
-      clientSecret: opts.clientSecret,
-      redirectUri,
-      codeVerifier,
-      codeChallenge,
-      state,
-      fixedScopes,
-      onSuccess: (tokens) => resolveFlow(tokens),
-      onFailure: (err) => rejectFlow(err),
-    })
-  );
+  let timeoutHandle: NodeJS.Timeout | undefined;
+  const armTimeout = (): void => {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+    timeoutHandle = setTimeout(() => onTimeout(ctx, timeoutMs), timeoutMs);
+  };
+
+  const ctx: FlowContext = {
+    mode,
+    clientId: opts.clientId,
+    clientSecret: opts.clientSecret,
+    redirectUri,
+    allowDelete:
+      mode === "interactive" ? opts.allowDeleteDefault === true : hasDeleteScope(firstScopes),
+    allowDeleteDefault: opts.allowDeleteDefault === true,
+    step: createStep(firstScopes),
+    stepNumber: 1,
+    lastTokens: null,
+    settled: false,
+    onTokens: opts.onTokens,
+    succeed(tokens) {
+      if (ctx.settled) return;
+      ctx.settled = true;
+      resolveFlow(tokens);
+    },
+    fail(err) {
+      if (ctx.settled) return;
+      ctx.settled = true;
+      if (ctx.mode === "upgrade") {
+        process.stderr.write(`[productboard-mcp] Scope upgrade not completed: ${err.message}\n`);
+        resolveFlow(null);
+        return;
+      }
+      rejectFlow(err);
+    },
+    restartTimeout: armTimeout,
+  };
+
+  const server: Server = createServer((req, res) => handleRequest(req, res, ctx));
 
   // Bind listener
   try {
@@ -82,27 +169,25 @@ export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile> 
     });
   } catch (err: unknown) {
     const e = err as NodeJS.ErrnoException;
-    if (e.code === "EADDRINUSE") {
-      throw createAuthError(
-        "port_in_use",
-        `OAuth callback port ${port} is in use. Free it or set PRODUCTBOARD_OAUTH_CALLBACK_PORT=<n> ` +
-          `(and add http://127.0.0.1:<n>/callback to your PB OAuth app's redirect URIs).`,
-        "set_env_var"
-      );
+    const bindError =
+      e.code === "EADDRINUSE"
+        ? createAuthError(
+            "port_in_use",
+            `OAuth callback port ${port} is in use. Free it or set PRODUCTBOARD_OAUTH_CALLBACK_PORT=<n> ` +
+              `(and add http://127.0.0.1:<n>/callback to your PB OAuth app's redirect URIs).`,
+            "set_env_var"
+          )
+        : createAuthError("filesystem", `Cannot bind callback listener: ${e.message}`, "set_env_var");
+    if (mode === "upgrade") {
+      process.stderr.write(`[productboard-mcp] Scope upgrade skipped: ${bindError.message}\n`);
+      return null;
     }
-    throw createAuthError("filesystem", `Cannot bind callback listener: ${e.message}`, "set_env_var");
+    throw bindError;
   }
 
-  // Open browser. If fixedScopes set, go straight to PB authorize URL. Otherwise show chooser.
-  const initialUrl = fixedScopes
-    ? buildAuthorizeUrl({
-        clientId: opts.clientId,
-        redirectUri,
-        scopes: fixedScopes,
-        state,
-        codeChallenge,
-      })
-    : `http://127.0.0.1:${port}/`;
+  // Open browser. Fixed/upgrade mode goes straight to PB; interactive shows the consent page.
+  const initialUrl =
+    mode === "interactive" ? `http://127.0.0.1:${port}/` : authorizeUrlForStep(ctx, ctx.step);
 
   const browserOpened = await tryOpenBrowser(initialUrl);
   if (!browserOpened) {
@@ -113,20 +198,10 @@ export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile> 
     process.stderr.write(`[productboard-mcp] Browser opened for OAuth setup: ${initialUrl}\n`);
   }
 
-  // Set up timeout
-  const timeoutHandle = setTimeout(() => {
-    rejectFlow(
-      createAuthError(
-        "denied",
-        `OAuth flow timed out after ${Math.round(timeoutMs / 60000)} minutes. Restart MCP to retry.`,
-        "restart_mcp"
-      )
-    );
-  }, timeoutMs);
+  armTimeout();
 
   try {
-    const tokens = await flowPromise;
-    return tokens;
+    return await flowPromise;
   } finally {
     clearTimeout(timeoutHandle);
     // Browsers default to keep-alive on the OAuth callback. server.close() alone
@@ -137,27 +212,103 @@ export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile> 
   }
 }
 
-interface HandlerContext {
+interface FlowContext {
+  mode: FlowMode;
   clientId: string;
   clientSecret?: string;
   redirectUri: string;
-  codeVerifier: string;
-  codeChallenge: string;
-  state: string;
-  fixedScopes?: string[];
-  onSuccess: (tokens: TokenFile) => void;
-  onFailure: (err: AuthError) => void;
+  /** Persisted into TokenFile.allowDelete; set from the consent form in interactive mode. */
+  allowDelete: boolean;
+  allowDeleteDefault: boolean;
+  /** The only step whose state a callback may carry. Replaced when step 2 starts. */
+  step: AuthStep;
+  stepNumber: 1 | 2;
+  /** Most recently persisted tokens (step-1 tokens while step 2 is pending). */
+  lastTokens: TokenFile | null;
+  settled: boolean;
+  onTokens?: (t: TokenFile) => void;
+  succeed: (tokens: TokenFile | null) => void;
+  fail: (err: AuthError) => void;
+  restartTimeout: () => void;
 }
 
-function handleRequest(req: IncomingMessage, res: ServerResponse, ctx: HandlerContext): void {
+function hasDeleteScope(scopes: readonly string[]): boolean {
+  return scopes.some((s) => s.endsWith(":delete"));
+}
+
+function authorizeUrlForStep(ctx: FlowContext, step: AuthStep): string {
+  return buildAuthorizeUrl({
+    clientId: ctx.clientId,
+    redirectUri: ctx.redirectUri,
+    scopes: step.scopes,
+    state: step.state,
+    codeChallenge: step.codeChallenge,
+  });
+}
+
+/** True while step-1 tokens exist and the role step has not completed. */
+function roleStepPending(ctx: FlowContext): boolean {
+  return ctx.stepNumber === 2 && ctx.lastTokens !== null;
+}
+
+/**
+ * End the flow with the already-persisted step-1 tokens because the role step
+ * did not complete. The session keeps working with baseline access.
+ */
+function finishWithBaseline(ctx: FlowContext): void {
+  const missing = missingScopes(ctx.lastTokens!.scope, ctx.step.scopes);
+  process.stderr.write(
+    `[productboard-mcp] Role upgrade not completed; continuing with baseline access (missing: ${missing.join(" ")}).\n`
+  );
+  ctx.succeed(ctx.lastTokens);
+}
+
+/**
+ * Fail the current step. While the role step is pending the step-1 session is
+ * kept (flow resolves with it); otherwise the flow fails with `err`.
+ */
+function failStep(ctx: FlowContext, err: AuthError): void {
+  if (roleStepPending(ctx)) {
+    process.stderr.write(`[productboard-mcp] ${err.message}\n`);
+    finishWithBaseline(ctx);
+    return;
+  }
+  ctx.fail(err);
+}
+
+function onTimeout(ctx: FlowContext, timeoutMs: number): void {
+  if (ctx.settled) return;
+  const minutes = Math.round(timeoutMs / 60000);
+  if (ctx.mode === "upgrade") {
+    process.stderr.write(
+      `[productboard-mcp] Scope upgrade not completed within ${minutes} minutes; continuing with existing access.\n`
+    );
+    ctx.succeed(null);
+    return;
+  }
+  if (roleStepPending(ctx)) {
+    finishWithBaseline(ctx);
+    return;
+  }
+  ctx.fail(
+    createAuthError(
+      "denied",
+      `OAuth flow timed out after ${minutes} minutes. Restart MCP to retry. ` +
+        `If Productboard showed 'Scopes … are not allowed for role …', your role is not supported by this MCP server.`,
+      "restart_mcp"
+    )
+  );
+}
+
+function handleRequest(req: IncomingMessage, res: ServerResponse, ctx: FlowContext): void {
   const url = new URL(req.url ?? "/", `http://127.0.0.1`);
 
-  if (req.method === "GET" && url.pathname === "/") {
-    serveChooserPage(res);
+  if (ctx.mode === "interactive" && req.method === "GET" && url.pathname === "/") {
+    serveConsentPage(res, ctx.allowDeleteDefault);
     return;
   }
 
-  if (req.method === "POST" && url.pathname === "/start") {
+  if (ctx.mode === "interactive" && req.method === "POST" && url.pathname === "/start") {
     void handleStartPost(req, res, ctx);
     return;
   }
@@ -172,48 +323,31 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, ctx: HandlerCo
   res.end("Not found");
 }
 
-function serveChooserPage(res: ServerResponse): void {
+function serveConsentPage(res: ServerResponse, allowDeleteDefault: boolean): void {
   const html = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Productboard MCP — Choose access level</title>
+  <title>Sign in to Productboard</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; max-width: 560px; margin: 4em auto; padding: 0 1em; color: #222; }
     h1 { font-size: 1.4em; }
-    fieldset { border: 1px solid #ddd; border-radius: 6px; padding: 1em 1.5em; margin: 1em 0; }
-    legend { font-weight: 600; padding: 0 0.5em; }
-    label { display: block; margin: 0.6em 0; }
-    label small { display: block; color: #666; margin-left: 1.7em; }
+    label { display: block; margin: 1.2em 0; }
     button { background: #1f6feb; color: white; border: 0; padding: 0.7em 1.4em; border-radius: 6px; font-size: 1em; cursor: pointer; }
     button:hover { background: #1a5fce; }
     .note { color: #666; font-size: 0.9em; margin-top: 1.5em; }
   </style>
 </head>
 <body>
-  <h1>Choose access level</h1>
+  <h1>Sign in to Productboard</h1>
   <form method="POST" action="/start">
-    <fieldset>
-      <legend>Productboard OAuth scope</legend>
-      <label>
-        <input type="radio" name="level" value="read">
-        Read only
-        <small>Browse and search. Cannot create or modify anything.</small>
-      </label>
-      <label>
-        <input type="radio" name="level" value="readwrite">
-        Read + Write
-        <small>Browse, search, create, update. Cannot delete.</small>
-      </label>
-      <label>
-        <input type="radio" name="level" value="full" checked>
-        Full access (recommended)
-        <small>Includes delete operations. Required for the full MCP tool surface (delete_entity, delete_note).</small>
-      </label>
-    </fieldset>
-    <button type="submit">Authorize with Productboard →</button>
+    <label>
+      <input type="checkbox" name="allowDelete" value="1"${allowDeleteDefault ? " checked" : ""}>
+      Allow delete operations (makers and admins only)
+    </label>
+    <button type="submit">Continue to Productboard →</button>
   </form>
-  <p class="note">Note: you can re-run setup later to change scope. Tokens are stored locally with file permissions 0600.</p>
+  <p class="note">Your Productboard role is detected automatically. Makers and admins are asked to approve twice the first time. If Productboard shows "Scopes … are not allowed for role …", return to your MCP client — your session will still work with the access your role allows. Viewers are not supported.</p>
 </body>
 </html>`;
   res.statusCode = 200;
@@ -224,41 +358,59 @@ function serveChooserPage(res: ServerResponse): void {
 async function handleStartPost(
   req: IncomingMessage,
   res: ServerResponse,
-  ctx: HandlerContext
+  ctx: FlowContext
 ): Promise<void> {
   const body = await readRequestBody(req);
+  if (ctx.settled || ctx.stepNumber !== 1 || ctx.lastTokens !== null) {
+    res.statusCode = 409;
+    res.setHeader("Content-Type", "text/plain");
+    res.end("Sign-in is already past this step. Return to your MCP client.");
+    return;
+  }
   const params = new URLSearchParams(body);
-  const levelRaw = params.get("level") ?? "full";
-  const level: ScopePreset =
-    levelRaw === "read" || levelRaw === "readwrite" || levelRaw === "full" ? levelRaw : "full";
-  const scopes = [...SCOPE_PRESETS[level]];
-
-  const authorizeUrl = buildAuthorizeUrl({
-    clientId: ctx.clientId,
-    redirectUri: ctx.redirectUri,
-    scopes,
-    state: ctx.state,
-    codeChallenge: ctx.codeChallenge,
-  });
+  ctx.allowDelete = params.has("allowDelete");
 
   res.statusCode = 302;
-  res.setHeader("Location", authorizeUrl);
+  res.setHeader("Location", authorizeUrlForStep(ctx, ctx.step));
   res.end();
+}
+
+function sendHtml(res: ServerResponse, status: number, title: string, body: string): void {
+  res.statusCode = status;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.end(
+    `<!doctype html><html><body style="font-family: system-ui; text-align: center; margin: 4em auto; max-width: 480px;">` +
+      `<h1>${title}</h1><p>${body}</p></body></html>`
+  );
 }
 
 async function handleCallback(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
-  ctx: HandlerContext
+  ctx: FlowContext
 ): Promise<void> {
+  if (ctx.settled) {
+    res.statusCode = 400;
+    res.setHeader("Content-Type", "text/plain");
+    res.end("Sign-in has already finished. Return to your MCP client.");
+    return;
+  }
+
   const error = url.searchParams.get("error");
   if (error) {
     const description = url.searchParams.get("error_description") ?? "(no description)";
-    res.statusCode = 400;
-    res.setHeader("Content-Type", "text/html; charset=utf-8");
-    res.end(`<h1>Authorization failed</h1><p>${escapeHtml(error)}: ${escapeHtml(description)}</p>`);
-    ctx.onFailure(
+    sendHtml(
+      res,
+      400,
+      "Authorization failed",
+      `${escapeHtml(error)}: ${escapeHtml(description)}` +
+        (roleStepPending(ctx)
+          ? " Your session continues with the access granted in the first step. You can close this tab."
+          : "")
+    );
+    failStep(
+      ctx,
       createAuthError(
         error === "access_denied" ? "denied" : "expired",
         `Productboard returned authorization error: ${error}. ${description}. Restart MCP to retry.`,
@@ -274,16 +426,17 @@ async function handleCallback(
   if (!code || !state) {
     res.statusCode = 400;
     res.end("Missing code or state in callback.");
-    ctx.onFailure(
-      createAuthError("expired", "Callback missing code or state", "restart_mcp")
-    );
+    failStep(ctx, createAuthError("expired", "Callback missing code or state", "restart_mcp"));
     return;
   }
 
-  if (state !== ctx.state) {
+  // Only the current step's state is accepted; a reused step-1 state during step 2
+  // is rejected like any other mismatch. The code is never exchanged.
+  if (state !== ctx.step.state) {
     res.statusCode = 400;
     res.end("Authorization state mismatch — possible CSRF. Aborting.");
-    ctx.onFailure(
+    failStep(
+      ctx,
       createAuthError(
         "expired",
         "OAuth state nonce did not match — possible CSRF attempt. Restart MCP to retry.",
@@ -301,7 +454,7 @@ async function handleCallback(
     code,
     client_id: ctx.clientId,
     redirect_uri: ctx.redirectUri,
-    code_verifier: ctx.codeVerifier,
+    code_verifier: ctx.step.codeVerifier,
   };
   if (ctx.clientSecret) {
     exchangeParams.client_secret = ctx.clientSecret;
@@ -321,7 +474,8 @@ async function handleCallback(
   } catch (netErr: unknown) {
     res.statusCode = 500;
     res.end("Token exchange failed (network error). Restart MCP to retry.");
-    ctx.onFailure(
+    failStep(
+      ctx,
       createAuthError(
         "expired",
         `Token exchange network error: ${(netErr as Error).message}`,
@@ -352,8 +506,8 @@ async function handleCallback(
     const message = describeTokenExchangeFailure(exchangeResponse.status, code, safeDetail);
     res.statusCode = 500;
     res.end("Token exchange failed. See MCP stderr for details.");
-    process.stderr.write(`[productboard-mcp] ${message}\n`);
-    ctx.onFailure(createAuthError("expired", message, "restart_mcp"));
+    if (!roleStepPending(ctx)) process.stderr.write(`[productboard-mcp] ${message}\n`);
+    failStep(ctx, createAuthError("expired", message, "restart_mcp"));
     return;
   }
 
@@ -365,10 +519,31 @@ async function handleCallback(
     scope: string;
   };
 
+  const role = decodeTokenRole(tokenResponse.access_token);
+  process.stderr.write(`[productboard-mcp] OAuth authorization step ${ctx.stepNumber} granted (role=${role}).\n`);
+
+  if (role === "viewer") {
+    // Viewers cannot read feedback via the API, so no tool would work. Do not persist.
+    sendHtml(
+      res,
+      403,
+      "Viewers are not supported",
+      "Productboard viewers cannot use this MCP server: the role does not allow reading feedback via the API. You can close this tab."
+    );
+    ctx.fail(
+      createAuthError(
+        "denied",
+        "Productboard viewers cannot use this MCP server: the role does not allow reading feedback via the API.",
+        "restart_mcp"
+      )
+    );
+    return;
+  }
+
   const now = new Date();
   const tokens: TokenFile = {
     schemaVersion: 1,
-    createdAt: now.toISOString(),
+    createdAt: ctx.lastTokens?.createdAt ?? now.toISOString(),
     updatedAt: now.toISOString(),
     accessToken: tokenResponse.access_token,
     accessTokenExpiresAt: new Date(now.getTime() + tokenResponse.expires_in * 1000).toISOString(),
@@ -379,6 +554,8 @@ async function handleCallback(
     scope: tokenResponse.scope,
     clientId: ctx.clientId,
     issuer: PRODUCTBOARD_OAUTH_ISSUER,
+    role,
+    allowDelete: ctx.allowDelete,
   };
 
   try {
@@ -388,22 +565,31 @@ async function handleCallback(
     res.end("Authorization succeeded but tokens could not be persisted. See MCP stderr.");
     const msg = (writeErr as Error).message ?? String(writeErr);
     process.stderr.write(`[productboard-mcp] Token persist error: ${msg}\n`);
-    ctx.onFailure(
-      createAuthError("filesystem", `Could not save tokens: ${msg}`, "restart_mcp")
-    );
+    failStep(ctx, createAuthError("filesystem", `Could not save tokens: ${msg}`, "restart_mcp"));
+    return;
+  }
+  ctx.lastTokens = tokens;
+  ctx.onTokens?.(tokens);
+
+  // Role step: only after the interactive baseline step. Fixed scopes and upgrade
+  // mode are single-step by design.
+  const nextScopes =
+    ctx.mode === "interactive" && ctx.stepNumber === 1 ? planNextStep(tokens, ctx.allowDelete) : null;
+
+  if (nextScopes) {
+    // Fresh PKCE verifier and state for step 2; the step-1 state stops being valid.
+    ctx.step = createStep(nextScopes);
+    ctx.stepNumber = 2;
+    ctx.restartTimeout();
+    process.stderr.write(`[productboard-mcp] Requesting additional access for role=${role}.\n`);
+    res.statusCode = 302;
+    res.setHeader("Location", authorizeUrlForStep(ctx, ctx.step));
+    res.end();
     return;
   }
 
-  res.statusCode = 200;
-  res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.end(
-    `<!doctype html><html><body style="font-family: system-ui; text-align: center; margin: 4em auto; max-width: 480px;">` +
-      `<h1>Authorization complete ✓</h1>` +
-      `<p>You can close this tab and return to your MCP client.</p>` +
-      `</body></html>`
-  );
-
-  ctx.onSuccess(tokens);
+  sendHtml(res, 200, "Authorization complete ✓", "You can close this tab and return to your MCP client.");
+  ctx.succeed(tokens);
 }
 
 function readRequestBody(req: IncomingMessage): Promise<string> {
@@ -484,4 +670,3 @@ function escapeHtml(s: string): string {
     c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === '"' ? "&quot;" : "&#39;"
   );
 }
-
