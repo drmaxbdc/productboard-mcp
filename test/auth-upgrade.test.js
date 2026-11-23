@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { shouldAttemptUpgrade } from "../build/auth/resolver.js";
-import { BASELINE_SCOPES, UPGRADE_RETRY_MS } from "../build/auth/types.js";
+import { BASELINE_SCOPES, targetScopes, UPGRADE_RETRY_MS } from "../build/auth/types.js";
 
 function fakeJwt(payload) {
   const seg = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -115,7 +115,30 @@ test("shouldAttemptUpgrade: legacy maker token without delete scopes keeps delet
   assert.ok(Array.isArray(scopes));
   assert.ok(scopes.includes("teams:read"));
   assert.ok(!scopes.includes("entities:delete"));
-  assert.ok(!scopes.includes("analytics:read"));
+});
+
+test("shouldAttemptUpgrade: legacy maker token keeps analytics:read and drops members_pii:read", () => {
+  const t = tokenFile({
+    accessToken: fakeJwt({ role: "maker" }),
+    scope: "entities:read entities:write notes:read notes:write analytics:read members_pii:read",
+  });
+  const scopes = shouldAttemptUpgrade(t, NOW, false);
+  assert.ok(Array.isArray(scopes));
+  assert.ok(scopes.includes("analytics:read"));
+  assert.ok(scopes.includes("members:read"));
+  assert.ok(!scopes.includes("members_pii:read"));
+  // Target first, then the extra granted scopes.
+  const target = targetScopes("maker", { allowDelete: false });
+  assert.deepEqual(scopes, [...target, "analytics:read"]);
+});
+
+test("shouldAttemptUpgrade: maker holding the target plus extras is not re-prompted", () => {
+  const t = tokenFile({
+    accessToken: fakeJwt({ role: "maker" }),
+    allowDelete: false,
+    scope: [...targetScopes("maker", { allowDelete: false }), "analytics:read"].join(" "),
+  });
+  assert.equal(shouldAttemptUpgrade(t, NOW, false), null);
 });
 
 test("shouldAttemptUpgrade: admin already holding the full target needs nothing", () => {

@@ -27,9 +27,9 @@ Makes sign-in role-aware, so Contributors can use the server, and moves the last
 
   Baseline: `entities:read`, `notes:read`, `notes:write`, `members:read`, `members:pii:read`, `teams:read`.
 - The consent page is a single form with an "Allow delete operations (makers and admins only)" checkbox, replacing the read / read-write / full presets.
-- `analytics:read` (used by `get_member_activities`) is requested for admins only.
+- `analytics:read` (used by `get_member_activities`) is requested for admins only. It is not requested for makers by default (unverified whether the maker role may hold it); existing grants are kept on upgrade.
 - Makers and admins approve twice on first sign-in (baseline, then full set).
-- Existing OAuth installs whose stored scopes lack their role's scopes are upgraded automatically at server start with one browser approval, at most once every 7 days. The current token keeps working until the upgrade is approved.
+- Existing OAuth installs whose stored scopes lack their role's scopes are upgraded automatically at server start with one browser approval, at most once every 7 days. The upgrade keeps every scope already granted (except the replaced `members_pii:read`), so it never narrows access. The current token keeps working until the upgrade is approved.
 - `PRODUCTBOARD_OAUTH_SCOPES` is unchanged: when set, it fixes the requested scopes and skips all role detection and upgrades.
 - `list_members` accepts `role: "viewer"` as a filter value.
 - The manual OAuth app registration hint lists the scopes this server requests.
