@@ -14,7 +14,7 @@ Makes sign-in role-aware, so Contributors can use the server, and moves the last
 - `list_members` and `get_member` work in OAuth mode. They need `members:read`, which was never requested; the old `members_pii:read` scope is replaced by `members:read`, `members:pii:read` and `teams:read`.
 - `search_notes` fulltext (`term`) and multi-tag AND (`allTags`) no longer call the retired v1 API (HTTP 410). `term` maps to the v2 fulltext search. `allTags` is applied client-side over the v2 OR results, scanning at most 2000 notes and returning a warning when the cap is hit before `limit` matches are found. The response keeps `apiVersion` (always `"v2"` now).
 - `add_note_comment` works again. It uses the undocumented v2 endpoint `POST /v2/notes/{id}/comments`, which needs `notes:write` (available to Contributors).
-- A 403 `access.missing_scope` error now names the missing scope and says what fixes it: restarting the MCP server (only when the startup upgrade would actually request the scope), deleting `tokens.json` and signing in again (when the upgrade is throttled or the scope is a delete scope that was not opted into), adding the scope to `PRODUCTBOARD_OAUTH_SCOPES`, or nothing on this side because the user's Productboard role does not allow it. Personal access tokens get their own explanation.
+- A 403 `access.missing_scope` error now names the missing scope and says what fixes it: restarting the MCP server (only when the startup upgrade would actually request the scope), deleting `tokens.json` and signing in again (when the upgrade is throttled or the scope is a delete scope that was not opted into), adding the scope to `PRODUCTBOARD_OAUTH_SCOPES`, or nothing on this side because the user's Productboard role does not allow it. For a personal access token it says that PAT access follows the token owner's role.
 
 ### Changed
 - OAuth sign-in is role-aware. The first approval requests a baseline set; the role is read from the access token, and makers and admins are sent to a second approval for their full set. Roles map to scopes as follows (`entities:delete` and `notes:delete` are added only when "Allow delete operations" is ticked, for makers and admins):
@@ -31,6 +31,7 @@ Makes sign-in role-aware, so Contributors can use the server, and moves the last
 - Makers and admins approve twice on first sign-in (baseline, then full set).
 - Existing OAuth installs whose stored scopes lack their role's scopes are upgraded automatically at server start with one browser approval, at most once every 7 days. The upgrade keeps every scope already granted (except the replaced `members_pii:read`), so it never narrows access. The current token keeps working until the upgrade is approved.
 - `PRODUCTBOARD_OAUTH_SCOPES` is unchanged: when set, it fixes the requested scopes and skips all role detection and upgrades.
+- Users of the former "Read only" preset are asked by the upgrade to approve their role's write scopes. To keep read-only access, set `PRODUCTBOARD_OAUTH_SCOPES`.
 - `list_members` accepts `role: "viewer"` as a filter value.
 - The manual OAuth app registration hint lists the scopes this server requests.
 
