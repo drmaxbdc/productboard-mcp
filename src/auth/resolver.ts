@@ -1,15 +1,19 @@
-import { readTokens } from "./token-store.js";
+import { readTokens, writeTokensAtomic } from "./token-store.js";
 import { performOAuthSetup, type SetupOptions } from "./oauth-setup.js";
 import { refreshIfNeeded, forceRefresh } from "./oauth-refresh.js";
 import { readRegistration, registerClient, writeRegistration } from "./oauth-register.js";
 import {
   createAuthError,
+  decodeTokenRole,
   DEFAULT_CALLBACK_PORT,
   DEFAULT_OAUTH_CLIENT_ID,
   isAuthError,
   isMissingRequiredClientSecret,
   resolveClientSecret,
+  missingScopes,
   setupHint,
+  targetScopes,
+  UPGRADE_RETRY_MS,
   type AuthError,
   type AuthMode,
   type AuthResolution,
@@ -139,6 +143,35 @@ function resolveFixedScopes(): string[] | undefined {
 }
 
 /**
+ * Decide whether stored tokens should get one background scope upgrade at startup.
+ * Returns the role's target scopes when some are missing, or null when:
+ *   - PRODUCTBOARD_OAUTH_SCOPES is set (fixed scopes always win),
+ *   - the role is contributor, unknown or viewer (nothing more can be requested),
+ *   - an upgrade was attempted within UPGRADE_RETRY_MS,
+ *   - nothing is missing.
+ * Tokens from 2.1.x carry no `role`/`allowDelete`; the role is decoded from the
+ * JWT and delete stays on when the stored grant already had a delete scope. Pure.
+ */
+export function shouldAttemptUpgrade(
+  t: TokenFile,
+  now: Date,
+  fixedScopesSet: boolean
+): string[] | null {
+  if (fixedScopesSet) return null;
+  const role = t.role ?? decodeTokenRole(t.accessToken);
+  if (role !== "admin" && role !== "maker") return null;
+  if (t.lastUpgradeAttemptAt !== undefined) {
+    // Malformed or future timestamps (clock skew) do not throttle; the next
+    // attempt rewrites the stamp, so this self-heals after one prompt.
+    const elapsed = now.getTime() - new Date(t.lastUpgradeAttemptAt).getTime();
+    if (elapsed >= 0 && elapsed < UPGRADE_RETRY_MS) return null;
+  }
+  const allowDelete = t.allowDelete ?? t.scope.includes(":delete");
+  const target = targetScopes(role, { allowDelete });
+  return missingScopes(t.scope, target).length > 0 ? target : null;
+}
+
+/**
  * Build the AuthResolution that the rest of the codebase uses to fetch Bearer tokens.
  * Runs the priority tree once at startup. Side effects:
  *   - May validate env vars and throw AuthError synchronously.
@@ -186,6 +219,9 @@ function makeOauthResolution(): AuthResolution {
   let tokens: TokenFile | null = null;
   let setupPromise: Promise<TokenFile | null> | null = null;
   let setupError: AuthError | null = null;
+  // Bumped whenever an authorization flow swaps in a new grant (onTokens), so a
+  // refresh of the previous grant that was already in flight cannot overwrite it.
+  let grantGeneration = 0;
 
   // Synchronously schedule the load-or-setup work. We don't await here so
   // the MCP initialize handshake can complete fast.
@@ -221,7 +257,28 @@ function makeOauthResolution(): AuthResolution {
           await beginSetup();
           return;
         }
-        tokens = loaded;
+        const upgradeScopes = shouldAttemptUpgrade(loaded, new Date(), fixedScopes !== undefined);
+        if (!upgradeScopes) {
+          tokens = loaded;
+          return;
+        }
+        // Stamp the attempt on disk BEFORE opening the browser, so a crash or an
+        // ignored tab still throttles the next start. Done before publishing the
+        // tokens in memory so a concurrent refresh (which re-reads tokens.json)
+        // cannot persist a copy without the stamp.
+        const stamped: TokenFile = { ...loaded, lastUpgradeAttemptAt: new Date().toISOString() };
+        try {
+          await writeTokensAtomic(stamped);
+        } catch (writeErr) {
+          tokens = loaded;
+          process.stderr.write(
+            `[productboard-mcp] Skipping scope upgrade: could not record the attempt in tokens.json: ` +
+              `${(writeErr as Error).message}\n`
+          );
+          return;
+        }
+        tokens = stamped;
+        startUpgrade(stamped, upgradeScopes);
         return;
       }
       await beginSetup();
@@ -229,6 +286,71 @@ function makeOauthResolution(): AuthResolution {
       setupError = toAuthError(err);
     }
   })();
+
+  /**
+   * Background scope upgrade for an existing session. Never touches setupError:
+   * the current tokens keep working, and failures only go to stderr.
+   */
+  function startUpgrade(base: TokenFile, scopes: string[]): void {
+    const role = base.role ?? decodeTokenRole(base.accessToken);
+    process.stderr.write(
+      `[productboard-mcp] Stored OAuth grant is missing scopes for role=${role}. ` +
+        `Opening the browser once to request them; existing access keeps working meanwhile.\n`
+    );
+    const opts: SetupOptions = {
+      clientId: clientId!,
+      clientSecret,
+      callbackPort,
+      upgradeOnly: { scopes },
+      onTokens: (t) => {
+        // performOAuthSetup has already persisted `t`. Carry over the throttle stamp
+        // (so a partial grant is not re-prompted on every start) and the original
+        // createdAt, then swap the upgraded tokens in.
+        const merged: TokenFile = {
+          ...t,
+          createdAt: base.createdAt,
+          lastUpgradeAttemptAt: base.lastUpgradeAttemptAt,
+        };
+        tokens = merged;
+        grantGeneration++;
+        void persistQuietly(merged);
+      },
+    };
+    // A null result (timeout, refusal, port busy) is already logged by
+    // performOAuthSetup; the existing tokens simply stay in place.
+    void performOAuthSetup(opts).catch(
+      (err: unknown) => {
+        // upgradeOnly never rejects by contract; defensive only.
+        const message = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[productboard-mcp] Scope upgrade failed: ${message}\n`);
+      }
+    );
+  }
+
+  async function persistQuietly(t: TokenFile): Promise<void> {
+    try {
+      await writeTokensAtomic(t);
+    } catch (writeErr) {
+      process.stderr.write(
+        `[productboard-mcp] Could not persist tokens: ${(writeErr as Error).message}\n`
+      );
+    }
+  }
+
+  /**
+   * Apply a refresh result unless a new grant was swapped in (background upgrade
+   * or setup step 2) while the refresh was in flight. In that case the newer grant
+   * wins, in memory and on disk, because the refresh may already have overwritten
+   * tokens.json with the older grant.
+   */
+  function adoptRefreshed(generation: number, refreshed: TokenFile): TokenFile {
+    if (generation !== grantGeneration && tokens) {
+      void persistQuietly(tokens);
+      return tokens;
+    }
+    tokens = refreshed;
+    return refreshed;
+  }
 
   async function beginSetup(): Promise<void> {
     if (!clientId) {
@@ -239,12 +361,42 @@ function makeOauthResolution(): AuthResolution {
         "restart_mcp"
       );
     }
-    const opts: SetupOptions = { clientId, clientSecret, callbackPort, fixedScopes };
+    const opts: SetupOptions = {
+      clientId,
+      clientSecret,
+      callbackPort,
+      fixedScopes,
+      // Baseline tokens become usable as soon as step 1 finishes, even while the
+      // role step (step 2) is still pending in the browser.
+      onTokens: (t) => {
+        tokens = t;
+        grantGeneration++;
+      },
+    };
     setupPromise = performOAuthSetup(opts);
     try {
-      tokens = await setupPromise;
+      const result = await setupPromise;
+      // onTokens has already delivered every persisted grant. Only fall back to the
+      // result when it did not; otherwise the (possibly since refreshed) in-memory
+      // tokens must not be replaced by the stale step result.
+      if (!tokens && result) {
+        tokens = result;
+      } else if (!tokens) {
+        // A null result is only an error when no step ever produced tokens.
+        setupError = createAuthError(
+          "denied",
+          "OAuth setup finished without granting any tokens. Restart MCP to retry.",
+          "restart_mcp"
+        );
+      }
     } catch (err) {
-      setupError = toAuthError(err);
+      if (tokens) {
+        // An earlier step already produced a working session; keep it.
+        const message = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[productboard-mcp] OAuth setup ended early; keeping the tokens already granted: ${message}\n`);
+      } else {
+        setupError = toAuthError(err);
+      }
     } finally {
       setupPromise = null;
     }
@@ -265,14 +417,14 @@ function makeOauthResolution(): AuthResolution {
         );
       }
 
-      tokens = await refreshIfNeeded(tokens);
-      return tokens.accessToken;
+      const generation = grantGeneration;
+      return adoptRefreshed(generation, await refreshIfNeeded(tokens)).accessToken;
     },
     async handleUnauthorized() {
       if (!tokens) return null;
       try {
-        tokens = await forceRefresh(tokens);
-        return tokens.accessToken;
+        const generation = grantGeneration;
+        return adoptRefreshed(generation, await forceRefresh(tokens)).accessToken;
       } catch (err) {
         setupError = toAuthError(err);
         throw err;
