@@ -109,6 +109,83 @@ export function matchesTagQuery(note: Note, allTags: string[], anyTag: string[])
   return anyTag.some((t) => names.has(t.toLowerCase()));
 }
 
+/** One page of V2 POST /notes/search. */
+export interface NoteSearchPage {
+  data: Note[];
+  links?: { next?: string };
+}
+
+export interface CollectSearchOptions {
+  /** Path (or absolute URL) of the first page. */
+  firstPath: string;
+  /** Number of notes to return. */
+  limit: number;
+  /** Client-side filter; when set, paging is bounded by `scanCap`. */
+  postFilter?: (n: Note) => boolean;
+  /** Maximum notes scanned while post-filtering. Defaults to ALLTAGS_SCAN_CAP. */
+  scanCap?: number;
+}
+
+export interface CollectSearchResult {
+  /** Matches, trimmed to `limit`. */
+  notes: Note[];
+  /** Cursor of the page after the last one fetched; only set when `limit` was reached. */
+  nextCursor?: string;
+  /** True when post-filtering stopped at `scanCap` with more pages left and fewer than `limit` matches. */
+  capHit: boolean;
+  /** Notes fetched (before post-filtering). */
+  scanned: number;
+}
+
+/**
+ * Auto-paginate a note search until `limit` matches are collected, the results
+ * run out, a page comes back empty (even with `links.next`), or, when
+ * post-filtering, `scanCap` notes have been scanned. Matches beyond `limit` on
+ * the last page are dropped (trim-to-limit; the returned cursor points at the
+ * following page). `fetchPage` is injected so the loop can be tested.
+ */
+export async function collectSearchResults(
+  fetchPage: (path: string) => Promise<NoteSearchPage>,
+  opts: CollectSearchOptions
+): Promise<CollectSearchResult> {
+  const { limit, postFilter } = opts;
+  const scanCap = opts.scanCap ?? ALLTAGS_SCAN_CAP;
+  const matched: Note[] = [];
+  let scanned = 0;
+  let currentPath = opts.firstPath;
+  let lastNext: string | undefined;
+
+  while (matched.length < limit) {
+    const resp = await fetchPage(currentPath);
+    const page = resp.data ?? [];
+    scanned += page.length;
+    if (page.length === 0) break; // empty page: stop even if links.next is present
+    if (postFilter) {
+      for (const n of page) if (postFilter(n)) matched.push(n);
+    } else {
+      matched.push(...page);
+    }
+    lastNext = resp.links?.next;
+    if (!lastNext || matched.length >= limit) break;
+    if (postFilter && scanned >= scanCap) break;
+    currentPath = lastNext;
+  }
+
+  let nextCursor: string | undefined;
+  if (lastNext && matched.length >= limit) {
+    try {
+      nextCursor = new URL(lastNext).searchParams.get("pageCursor") ?? undefined;
+    } catch { /* ignore */ }
+  }
+
+  return {
+    notes: matched.slice(0, limit),
+    nextCursor,
+    capHit: !!postFilter && matched.length < limit && !!lastNext && scanned >= scanCap,
+    scanned,
+  };
+}
+
 export function registerNoteTools(server: McpServer) {
   server.tool(
     "list_notes",
@@ -455,40 +532,17 @@ export function registerNoteTools(server: McpServer) {
         const postFilter = needsTagPostFilter(allTagsList, anyTagList);
 
         // Auto-paginate v2 POST /notes/search until `limit` matches (or the scan cap when post-filtering).
-        const maxItems = limit;
-        const matched: Note[] = [];
-        let scanned = 0;
-        let currentPath: string =
-          "/notes/search" + (pageCursor ? `?pageCursor=${encodeURIComponent(pageCursor)}` : "");
-        let lastNext: string | undefined;
-
-        while (matched.length < maxItems) {
-          const resp = await apiRequest<{ data: Note[]; links?: { next?: string } }>(
-            "POST",
-            currentPath,
-            body
-          );
-          const page = resp.data ?? [];
-          scanned += page.length;
-          if (page.length === 0) break; // empty page: stop even if links.next is present
-          if (postFilter) {
-            for (const n of page) if (matchesTagQuery(n, allTagsList, anyTagList)) matched.push(n);
-          } else {
-            matched.push(...page);
+        const result = await collectSearchResults(
+          (path) => apiRequest<NoteSearchPage>("POST", path, body),
+          {
+            firstPath:
+              "/notes/search" + (pageCursor ? `?pageCursor=${encodeURIComponent(pageCursor)}` : ""),
+            limit,
+            postFilter: postFilter
+              ? (n) => matchesTagQuery(n, allTagsList, anyTagList)
+              : undefined,
           }
-          lastNext = resp.links?.next;
-          if (!lastNext || matched.length >= maxItems) break;
-          if (postFilter && scanned >= ALLTAGS_SCAN_CAP) break;
-          currentPath = lastNext;
-        }
-
-        const trimmed = matched.slice(0, maxItems);
-        let nextCursor: string | undefined;
-        if (lastNext && matched.length >= maxItems) {
-          try {
-            nextCursor = new URL(lastNext).searchParams.get("pageCursor") ?? undefined;
-          } catch { /* ignore */ }
-        }
+        );
 
         const warnings: string[] = [];
         if (last && !translatedLast) {
@@ -502,7 +556,7 @@ export function registerNoteTools(server: McpServer) {
               `Prefer passing updatedFrom directly.`
           );
         }
-        if (postFilter && matched.length < maxItems && lastNext && scanned >= ALLTAGS_SCAN_CAP) {
+        if (result.capHit) {
           warnings.push(
             `Scanned ${ALLTAGS_SCAN_CAP} notes for allTags matches; narrow the query (dates, owner) for complete results.`
           );
@@ -510,9 +564,9 @@ export function registerNoteTools(server: McpServer) {
 
         return toolResult({
           apiVersion: "v2",
-          notes: trimmed,
-          count: trimmed.length,
-          nextPageCursor: nextCursor,
+          notes: result.notes,
+          count: result.notes.length,
+          nextPageCursor: result.nextCursor,
           ...(warnings.length ? { _warnings: warnings } : {}),
         });
       } catch (error) {
