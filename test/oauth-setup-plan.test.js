@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BASELINE_SCOPES, targetScopes } from "../build/auth/types.js";
-import { classifyCallback, planNextStep } from "../build/auth/oauth-setup.js";
+import { baselineFallbackNotice, classifyCallback, planNextStep } from "../build/auth/oauth-setup.js";
 
 function fakeJwt(payload) {
   const seg = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -76,4 +76,24 @@ test("classifyCallback: unknown or stale state, or missing code/state, is ignore
   assert.equal(classifyCallback(new URLSearchParams(), "s2"), "ignore");
   assert.equal(classifyCallback(new URLSearchParams({ error: "access_denied", state: "s1" }), "s2"), "ignore");
   assert.equal(classifyCallback(new URLSearchParams({ error: "access_denied" }), "s2"), "ignore");
+});
+
+test("baselineFallbackNotice: keeps the existing text without delete scopes", () => {
+  const msg = baselineFallbackNotice(["entities:write"], targetScopes("maker", { allowDelete: false }));
+  assert.equal(
+    msg,
+    "Role upgrade not completed; continuing with baseline access (missing: entities:write)."
+  );
+});
+
+test("baselineFallbackNotice: delete scopes requested -> advises signing in without the delete box", () => {
+  const msg = baselineFallbackNotice(
+    ["entities:write", "entities:delete", "notes:delete"],
+    targetScopes("maker", { allowDelete: true })
+  );
+  assert.equal(
+    msg,
+    "Role upgrade not completed; continuing with baseline access (missing: entities:write entities:delete notes:delete). " +
+      'If Productboard rejected the request, sign in again without ticking "Allow delete operations" (delete tokens.json and restart).'
+  );
 });

@@ -34,7 +34,7 @@ The MCP requests only the scopes your Productboard role is allowed to hold. Prod
 
 1. **First approval (everyone).** The browser opens a local consent page with an **Allow delete operations (makers and admins only)** checkbox. The first approval requests the baseline scopes.
 2. **Role detection.** The role is read from the access token that comes back. Contributors are done after step 1.
-3. **Second approval (makers and admins).** You are redirected once more to approve your role's full set. If you decline or the page rejects it, the baseline token stays active and the MCP logs which scopes were not granted.
+3. **Second approval (makers and admins).** You are redirected once more to approve your role's full set. If you decline or the page rejects it, the baseline token stays active, the MCP logs which scopes were not granted, and the startup upgrade does not ask again for 7 days. If you ticked "Allow delete operations" and Productboard rejected the request, delete `tokens.json` and sign in again without ticking it.
 
 | Role | Scopes requested |
 | --- | --- |

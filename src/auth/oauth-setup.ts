@@ -270,15 +270,37 @@ function roleStepPending(ctx: FlowContext): boolean {
 }
 
 /**
+ * stderr notice for a role step that did not complete. When the step requested a
+ * delete scope, a likely cause is a role that may not hold it, so the notice says
+ * how to sign in again without the opt-in. Pure.
+ */
+export function baselineFallbackNotice(missing: readonly string[], requested: readonly string[]): string {
+  const base = `Role upgrade not completed; continuing with baseline access (missing: ${missing.join(" ")}).`;
+  return hasDeleteScope(requested)
+    ? `${base} If Productboard rejected the request, sign in again without ticking "Allow delete operations" (delete tokens.json and restart).`
+    : base;
+}
+
+/**
  * End the flow with the already-persisted step-1 tokens because the role step
- * did not complete. The session keeps working with baseline access.
+ * did not complete. The session keeps working with baseline access. Those tokens
+ * were persisted with `lastUpgradeAttemptAt` when step 2 started, so the startup
+ * upgrade does not re-prompt within UPGRADE_RETRY_MS.
  */
 function finishWithBaseline(ctx: FlowContext): void {
   const missing = missingScopes(ctx.lastTokens!.scope, ctx.step.scopes);
-  process.stderr.write(
-    `[productboard-mcp] Role upgrade not completed; continuing with baseline access (missing: ${missing.join(" ")}).\n`
-  );
+  process.stderr.write(`[productboard-mcp] ${baselineFallbackNotice(missing, ctx.step.scopes)}\n`);
   ctx.succeed(ctx.lastTokens);
+}
+
+/**
+ * Retry advice for a failed step. Only a failure that ends the flow needs a
+ * restart; a failed role step or upgrade keeps the current session.
+ */
+function retryAdvice(ctx: FlowContext): string {
+  return ctx.mode === "upgrade" || roleStepPending(ctx)
+    ? "Continuing with current access."
+    : "Restart MCP to retry.";
 }
 
 /**
@@ -365,7 +387,7 @@ function serveConsentPage(res: ServerResponse, allowDeleteDefault: boolean): voi
     </label>
     <button type="submit">Continue to Productboard →</button>
   </form>
-  <p class="note">Your Productboard role is detected automatically. Makers and admins are asked to approve twice the first time. If Productboard shows "Scopes … are not allowed for role …", return to your MCP client — your session will still work with the access your role allows. Viewers are not supported.</p>
+  <p class="note">Your Productboard role is detected automatically. Makers and admins are asked to approve twice the first time. If Productboard shows "Scopes … are not allowed for role …", return to your MCP client — your session will continue with baseline access (read, feedback write, members and teams). Viewers are not supported.</p>
 </body>
 </html>`;
   res.statusCode = 200;
@@ -447,7 +469,7 @@ async function handleCallback(
       ctx,
       createAuthError(
         error === "access_denied" ? "denied" : "expired",
-        `Productboard returned authorization error: ${error}. ${description}. Restart MCP to retry.`,
+        `Productboard returned authorization error: ${error}. ${description}. ${retryAdvice(ctx)}`,
         "restart_mcp"
       )
     );
@@ -483,7 +505,7 @@ async function handleCallback(
     });
   } catch (netErr: unknown) {
     res.statusCode = 500;
-    res.end("Token exchange failed (network error). Restart MCP to retry.");
+    res.end(`Token exchange failed (network error). ${retryAdvice(ctx)}`);
     failStep(
       ctx,
       createAuthError(
@@ -566,7 +588,22 @@ async function handleCallback(
     issuer: PRODUCTBOARD_OAUTH_ISSUER,
     role,
     allowDelete: ctx.allowDelete,
+    // Step-2 tokens keep the stamp written with the step-1 tokens (see below).
+    ...(ctx.lastTokens?.lastUpgradeAttemptAt
+      ? { lastUpgradeAttemptAt: ctx.lastTokens.lastUpgradeAttemptAt }
+      : {}),
   };
+
+  // Role step: only after the interactive baseline step. Fixed scopes and upgrade
+  // mode are single-step by design.
+  const nextScopes =
+    ctx.mode === "interactive" && ctx.stepNumber === 1 ? planNextStep(tokens, ctx.allowDelete) : null;
+  if (nextScopes) {
+    // Stamp the role step as an upgrade attempt before it starts, like the startup
+    // upgrade does: if it is rejected or abandoned, the persisted baseline tokens
+    // already throttle the next startup upgrade (and refreshes carry the stamp over).
+    tokens.lastUpgradeAttemptAt = now.toISOString();
+  }
 
   try {
     await writeTokensAtomic(tokens);
@@ -580,11 +617,6 @@ async function handleCallback(
   }
   ctx.lastTokens = tokens;
   ctx.onTokens?.(tokens);
-
-  // Role step: only after the interactive baseline step. Fixed scopes and upgrade
-  // mode are single-step by design.
-  const nextScopes =
-    ctx.mode === "interactive" && ctx.stepNumber === 1 ? planNextStep(tokens, ctx.allowDelete) : null;
 
   if (nextScopes) {
     // Fresh PKCE verifier and state for step 2; the step-1 state stops being valid.
