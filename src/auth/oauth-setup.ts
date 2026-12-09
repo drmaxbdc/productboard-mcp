@@ -495,10 +495,10 @@ export function renderUpgradePage(role: PbRole, missing: readonly string[], auth
   return pageShell(
     "Productboard MCP needs additional access",
     `  <h1>Productboard MCP needs additional access</h1>
-  <p>Your current sign-in keeps working. ${roleText} allows access that your current authorization does not include:</p>
+  <p>Your current sign-in keeps working. ${roleText} allows access that your stored sign-in does not include (for example after an update of the MCP server):</p>
   <div class="box">${scopeList(missing)}</div>
   <p><a class="button" href="${escapeHtml(authorizeUrl)}">Continue to Productboard →</a></p>
-  <p class="note">This happens once after an update of the MCP server. Productboard may ask for your workspace domain. If you skip this, the MCP server keeps working with your current access and asks again on the first start after 7 days.</p>`
+  <p class="note">Productboard may ask for your workspace domain. If you skip this, the MCP server keeps working with your current access and asks again on the first start after 7 days.</p>`
   );
 }
 
@@ -554,9 +554,11 @@ async function handleCallback(
     // Never exchanged and never fatal: the flow keeps waiting for the real callback.
     res.statusCode = 400;
     res.setHeader("Content-Type", "text/plain");
+    const resume = ctx.resumeHtml ? ` To continue, open ${new URL("/", ctx.redirectUri).href}.` : "";
     res.end(
       "This link does not match the pending Productboard authorization and was ignored. " +
-        "Finish the sign-in in the most recent Productboard tab, or return to your MCP client."
+        "Finish the sign-in in the most recent Productboard tab, or return to your MCP client." +
+        resume
     );
     process.stderr.write(
       `[productboard-mcp] Ignored an OAuth callback that does not match the pending authorization step.\n`
@@ -735,15 +737,19 @@ async function handleCallback(
     ctx.stepNumber = 2;
     ctx.restartTimeout();
     process.stderr.write(`[productboard-mcp] Requesting additional access for role=${role}.\n`);
-    // An explanatory page instead of a silent redirect, so the second Productboard
-    // approval does not come as a surprise. GET / serves it again if the tab closes.
+    // An explanatory page instead of a silent redirect to Productboard, so the second
+    // approval does not come as a surprise. Redirect to GET / (which serves it) rather
+    // than answering /callback with it: a reload of /callback would carry the spent
+    // step-1 state and be ignored with a 400.
     ctx.resumeHtml = renderRoleStepPage(
       role,
       missingScopes(tokens.scope, nextScopes),
       authorizeUrlForStep(ctx, ctx.step)
     );
     ctx.onApprovalPending?.(nextScopes);
-    sendPage(res, 200, ctx.resumeHtml);
+    res.statusCode = 303;
+    res.setHeader("Location", "/");
+    res.end();
     return;
   }
 
