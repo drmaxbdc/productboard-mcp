@@ -138,6 +138,15 @@ export function targetScopes(role: PbRole, opts: { allowDelete: boolean }): stri
   return scopes;
 }
 
+/**
+ * Scopes not in a role's target set because it is not verified that Productboard
+ * lets the role hold them (unlike the verified Contributor rejections). A 403 for
+ * one of these points to PRODUCTBOARD_OAUTH_SCOPES instead of "role does not allow".
+ */
+export const UNVERIFIED_ROLE_SCOPES: Readonly<Partial<Record<PbRole, readonly string[]>>> = {
+  maker: ["analytics:read"],
+};
+
 /** Scopes in `target` that are absent from the space-separated `granted` string. */
 export function missingScopes(granted: string, target: readonly string[]): string[] {
   const have = new Set(granted.split(/\s+/).filter(Boolean));
@@ -165,6 +174,35 @@ export function decodeTokenRole(accessToken: string): PbRole {
   } catch {
     return "unknown";
   }
+}
+
+/**
+ * Workspace and user claims (`space_id`, `user_id`) of a JWT access token, without
+ * verifying the signature. Missing or unreadable claims are undefined. Never throws.
+ */
+export function decodeTokenIdentity(accessToken: string): { spaceId?: string; userId?: string } {
+  try {
+    const parts = accessToken.split(".");
+    if (parts.length !== 3) return {};
+    const p = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
+    const str = (v: unknown): string | undefined =>
+      typeof v === "string" || typeof v === "number" ? String(v) : undefined;
+    return { spaceId: str(p.space_id), userId: str(p.user_id) };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * False only when both tokens carry a workspace or user claim and they differ, i.e.
+ * the new grant was issued for another Productboard workspace or user. Pure.
+ */
+export function sameIdentity(previousToken: string, nextToken: string): boolean {
+  const a = decodeTokenIdentity(previousToken);
+  const b = decodeTokenIdentity(nextToken);
+  if (a.spaceId && b.spaceId && a.spaceId !== b.spaceId) return false;
+  if (a.userId && b.userId && a.userId !== b.userId) return false;
+  return true;
 }
 
 export const PRODUCTBOARD_OAUTH_ISSUER = "https://app.productboard.com";

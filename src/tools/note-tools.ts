@@ -453,12 +453,14 @@ export function registerNoteTools(server: McpServer) {
     },
     async ({ noteId, content }) => {
       try {
-        const response = await apiRequest<{ data: { id: string } }>(
+        const response = await apiRequest<{ data?: { id?: string } } | undefined>(
           "POST",
           `/notes/${noteId}/comments`,
           { data: { content } }
         );
-        return toolResult({ id: response.data.id, noteId });
+        // Undocumented endpoint: a changed response shape must not turn a posted
+        // comment into an error (an LLM caller would retry and post it twice).
+        return toolResult({ id: response?.data?.id ?? null, noteId, posted: true });
       } catch (error) {
         return toolError(describeCommentError(error));
       }

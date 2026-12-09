@@ -164,3 +164,34 @@ test("apiRequest: 403 access.missing_scope asks the resolution whether an approv
     globalThis.fetch = realFetch;
   }
 });
+
+test("describeMissingScope: maker missing analytics:read is pointed to PRODUCTBOARD_OAUTH_SCOPES, not told the role forbids it", () => {
+  const msg = describeMissingScope("analytics:read", "oauth", "maker", { wouldUpgradeRequest: false });
+  assert.match(msg, /not verified/);
+  assert.match(
+    msg,
+    /PRODUCTBOARD_OAUTH_SCOPES="entities:read notes:read notes:write members:read members:pii:read teams:read entities:write analytics:read"/
+  );
+  assert.match(msg, /role detection and automatic scope upgrades are off/);
+  assert.match(msg, /not allowed for role maker/);
+  assert.doesNotMatch(msg, /does not allow analytics:read, so this tool is unavailable/);
+});
+
+test("describeMissingScope: maker with PRODUCTBOARD_OAUTH_SCOPES set is told to add analytics:read there", () => {
+  const msg = describeMissingScope("analytics:read", "oauth", "maker", { fixedScopes: true });
+  assert.match(msg, /Add analytics:read to PRODUCTBOARD_OAUTH_SCOPES and restart/);
+  assert.doesNotMatch(msg, /role detection/);
+});
+
+test("describeMissingScope: contributor with fixed scopes still hears the role does not allow analytics:read", () => {
+  const msg = describeMissingScope("analytics:read", "oauth", "contributor", { fixedScopes: true });
+  assert.match(msg, /role .*contributor.* does not allow/i);
+  assert.doesNotMatch(msg, /PRODUCTBOARD_OAUTH_SCOPES/);
+});
+
+test("describeMissingScope: unknown role missing a baseline scope -> delete tokens.json (every sign-in requests it)", () => {
+  const msg = describeMissingScope("members:read", "oauth", "unknown", { wouldUpgradeRequest: false });
+  assert.match(msg, /which every sign-in requests/);
+  assert.match(msg, /tokens\.json/);
+  assert.doesNotMatch(msg, /could not be determined/);
+});

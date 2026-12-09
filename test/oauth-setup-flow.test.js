@@ -7,6 +7,7 @@ import { mkdtempSync, writeFileSync, chmodSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
+import { request as httpRequest } from "node:http";
 
 const dir = mkdtempSync(join(tmpdir(), "pb-flow-"));
 for (const name of ["open", "xdg-open"]) {
@@ -138,5 +139,109 @@ test("interactive admin: step 1 redirects to a local Step 1 of 2 page, reload-sa
     assert.deepEqual(persisted, [BASELINE_SCOPES.join(" ")]);
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+function rawGet(port, path, host) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path, headers: { Host: host } }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function stubTokenEndpoint(responses, delayMs = 0) {
+  const realFetch = globalThis.fetch;
+  let n = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === PRODUCTBOARD_OAUTH_TOKEN_URL) {
+      const body = responses[Math.min(n++, responses.length - 1)];
+      if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return realFetch(url, init);
+  };
+  return { restore: () => (globalThis.fetch = realFetch), calls: () => n };
+}
+
+const grant = (claims, scope) => ({
+  access_token: fakeJwt(claims),
+  refresh_token: "r",
+  expires_in: 3600,
+  refresh_token_expires_in: 86400,
+  scope,
+});
+
+test("listener refuses a foreign Host header (DNS-rebinding guard)", async () => {
+  const port = await freePort();
+  const flow = performOAuthSetup({
+    clientId: "test-client",
+    callbackPort: port,
+    timeoutMs: 400,
+    upgradeOnly: { scopes: ["members:read"], grantedScope: "", role: "admin" },
+  });
+  await waitForListener(`http://127.0.0.1:${port}/`);
+  assert.equal(await rawGet(port, "/", `evil.example:${port}`), 400);
+  assert.equal(await rawGet(port, "/", `localhost:${port}`), 200);
+  assert.equal(await flow, null);
+});
+
+test("a duplicate step-1 callback during a slow exchange is ignored and does not fail the sign-in", async () => {
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}/`;
+  const stub = stubTokenEndpoint([grant({ role: "contributor" }, BASELINE_SCOPES.join(" "))], 150);
+  try {
+    const flow = performOAuthSetup({ clientId: "test-client", callbackPort: port, timeoutMs: 3000 });
+    await waitForListener(base);
+    const start = await fetch(`${base}start`, {
+      method: "POST",
+      body: "",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      redirect: "manual",
+    });
+    const state = new URL(start.headers.get("location")).searchParams.get("state");
+    const first = fetch(`${base}callback?code=c1&state=${state}`, { redirect: "manual" });
+    await new Promise((r) => setTimeout(r, 30));
+    const dup = await fetch(`${base}callback?code=c1&state=${state}`, { redirect: "manual" });
+    assert.equal(dup.status, 400);
+    assert.equal((await first).status, 200);
+    const result = await flow;
+    assert.equal(result.scope, BASELINE_SCOPES.join(" "));
+    assert.equal(stub.calls(), 1, "the duplicate was never exchanged");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a step-2 grant for another workspace is refused and the step-1 session is kept", async () => {
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}/`;
+  const stub = stubTokenEndpoint([
+    grant({ role: "admin", space_id: "1", user_id: "7" }, BASELINE_SCOPES.join(" ")),
+    grant({ role: "admin", space_id: "2", user_id: "7" }, targetScopes("admin", { allowDelete: false }).join(" ")),
+  ]);
+  try {
+    const flow = performOAuthSetup({ clientId: "test-client", callbackPort: port, timeoutMs: 3000 });
+    await waitForListener(base);
+    const start = await fetch(`${base}start`, {
+      method: "POST",
+      body: "",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      redirect: "manual",
+    });
+    const state1 = new URL(start.headers.get("location")).searchParams.get("state");
+    await fetch(`${base}callback?code=c1&state=${state1}`, { redirect: "manual" });
+    const html = await (await fetch(base)).text();
+    const state2 = new URL(html.match(/href="([^"]+)"/)[1].replaceAll("&amp;", "&")).searchParams.get("state");
+    const cb2 = await fetch(`${base}callback?code=c2&state=${state2}`, { redirect: "manual" });
+    assert.equal(cb2.status, 409);
+    assert.match(await cb2.text(), /different Productboard workspace or user/);
+    const result = await flow;
+    assert.equal(result.scope, BASELINE_SCOPES.join(" "), "baseline session kept");
+  } finally {
+    stub.restore();
   }
 });

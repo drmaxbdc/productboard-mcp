@@ -1,6 +1,6 @@
 import { ProductboardApiError } from "../utils.js";
 import type { PaginatedResponse } from "../types.js";
-import { resolveFixedScopes, setupHint, targetScopes } from "../auth/types.js";
+import { BASELINE_SCOPES, resolveFixedScopes, setupHint, targetScopes, UNVERIFIED_ROLE_SCOPES } from "../auth/types.js";
 import { getTokenPath } from "../auth/token-store.js";
 import type { AuthError, AuthResolution, PbRole } from "../auth/types.js";
 
@@ -83,6 +83,19 @@ export function describeMissingScope(
     return `${prefix}. Restart the MCP server; it will ask you to approve ${scope} in the browser.`;
   }
   const roleCanHold = targetScopes(role, { allowDelete: true }).includes(scope);
+  const unverified = UNVERIFIED_ROLE_SCOPES[role]?.includes(scope) ?? false;
+  if (unverified) {
+    const tryIt = restart.fixedScopes
+      ? `Add ${scope} to PRODUCTBOARD_OAUTH_SCOPES and restart the MCP server.`
+      : `To try it, set PRODUCTBOARD_OAUTH_SCOPES="${[...targetScopes(role, { allowDelete: false }), scope].join(" ")}" ` +
+        `(add entities:delete notes:delete if you use deletes) and restart the MCP server. ` +
+        `While it is set, role detection and automatic scope upgrades are off.`;
+    return (
+      `${prefix}. This server does not request ${scope} for the ${role} role by default, because it is not verified ` +
+      `that Productboard lets that role hold it. ${tryIt} If Productboard then shows "Scopes … are not allowed for role ${role}", ` +
+      `your role does not allow ${scope}; remove it from PRODUCTBOARD_OAUTH_SCOPES again.`
+    );
+  }
   if (role !== "unknown" && !roleCanHold) {
     return (
       `Productboard rejected the request: your Productboard role (${role}) does not allow ${scope}, ` +
@@ -95,7 +108,7 @@ export function describeMissingScope(
       `Add ${scope} to PRODUCTBOARD_OAUTH_SCOPES and restart the MCP server.`
     );
   }
-  if (role === "unknown") {
+  if (role === "unknown" && !BASELINE_SCOPES.includes(scope)) {
     return (
       `Productboard rejected the request: the required scope ${scope} is missing, and your Productboard role could not be determined, ` +
       `so it is unclear whether re-authorizing would help. Ask a Productboard admin whether your role allows ${scope}.`
@@ -104,8 +117,9 @@ export function describeMissingScope(
   const tickDelete = scope.endsWith(":delete")
     ? `, ticking "Allow delete operations" on the sign-in page`
     : "";
+  const canHold = role === "unknown" ? "which every sign-in requests" : `which your Productboard role (${role}) can hold`;
   return (
-    `${prefix}, which your Productboard role (${role}) can hold, but a restart alone will not request it. ` +
+    `${prefix}, ${canHold}, but a restart alone will not request it. ` +
     `Delete ${getTokenPath()} and restart the MCP server to sign in again${tickDelete}.`
   );
 }

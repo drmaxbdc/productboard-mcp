@@ -12,6 +12,7 @@ import {
   PRODUCTBOARD_OAUTH_AUTHORIZE_URL,
   PRODUCTBOARD_OAUTH_ISSUER,
   PRODUCTBOARD_OAUTH_TOKEN_URL,
+  sameIdentity,
   SETUP_TIMEOUT_MS,
   targetScopes,
   type AuthError,
@@ -47,7 +48,7 @@ export interface SetupOptions {
    * and `role` only shape that page. Never rejects: a timeout or failure resolves
    * with `null`.
    */
-  upgradeOnly?: { scopes: string[]; grantedScope?: string; role?: PbRole };
+  upgradeOnly?: { scopes: string[]; grantedScope?: string; role?: PbRole; currentAccessToken?: string };
   /**
    * Called with the requested scopes when a browser approval starts that extends a
    * session which already works (the startup upgrade, or the role step after
@@ -112,6 +113,8 @@ interface AuthStep {
   codeVerifier: string;
   codeChallenge: string;
   state: string;
+  /** Set once a callback for this step is being exchanged; duplicates are then ignored. */
+  consumed?: boolean;
 }
 
 function createStep(scopes: readonly string[]): AuthStep {
@@ -204,6 +207,7 @@ export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile |
     },
     restartTimeout: armTimeout,
     onApprovalPending: opts.onApprovalPending,
+    currentAccessToken: opts.upgradeOnly?.currentAccessToken,
   };
 
   const server: Server = createServer((req, res) => handleRequest(req, res, ctx));
@@ -289,6 +293,8 @@ interface FlowContext {
   fail: (err: AuthError) => void;
   restartTimeout: () => void;
   onApprovalPending?: (scopes: readonly string[] | null) => void;
+  /** Access token of the session an upgrade extends; the new grant must match its workspace and user. */
+  currentAccessToken?: string;
   /**
    * Page served on GET / once a step that links to Productboard is waiting (role
    * step or upgrade), so a closed tab can be reopened. Unset before that.
@@ -388,6 +394,24 @@ function onTimeout(ctx: FlowContext, timeoutMs: number): void {
 
 function handleRequest(req: IncomingMessage, res: ServerResponse, ctx: FlowContext): void {
   const url = new URL(req.url ?? "/", `http://127.0.0.1`);
+
+  // DNS-rebinding guard: a page on another origin that resolves to 127.0.0.1 sends
+  // its own Host. Only the loopback names this listener is reached by are served.
+  const port = new URL(ctx.redirectUri).port;
+  const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (!allowedHosts.includes((req.headers.host ?? "").toLowerCase())) {
+    res.statusCode = 400;
+    res.setHeader("Content-Type", "text/plain");
+    res.end("Unexpected Host header.");
+    return;
+  }
+  const origin = req.headers.origin;
+  if (req.method === "POST" && origin && !allowedHosts.some((h) => origin.toLowerCase() === `http://${h}`)) {
+    res.statusCode = 403;
+    res.setHeader("Content-Type", "text/plain");
+    res.end("Cross-origin request refused.");
+    return;
+  }
 
   if (req.method === "GET" && url.pathname === "/") {
     if (ctx.resumeHtml && !ctx.settled) {
@@ -555,7 +579,9 @@ async function handleCallback(
     return;
   }
 
-  const action = classifyCallback(url.searchParams, ctx.step.state);
+  // A duplicate of a callback that is already being exchanged (browser retry,
+  // double load) is ignored instead of failing the step with a spent code.
+  const action = ctx.step.consumed ? "ignore" : classifyCallback(url.searchParams, ctx.step.state);
   if (action === "ignore") {
     // Not a response to the pending step (stale tab, replayed link, stray request).
     // Never exchanged and never fatal: the flow keeps waiting for the real callback.
@@ -597,6 +623,7 @@ async function handleCallback(
   }
 
   const code = url.searchParams.get("code")!;
+  ctx.step.consumed = true;
 
   // Exchange code for tokens. client_secret is included when present (Confidential
   // Client, the only kind PB's admin UI issues). For true Public Clients (PKCE-only,
@@ -690,6 +717,27 @@ async function handleCallback(
       createAuthError(
         "denied",
         "Productboard viewers cannot use this MCP server: the role does not allow reading feedback via the API.",
+        "restart_mcp"
+      )
+    );
+    return;
+  }
+
+  // A role step or upgrade must extend the same Productboard workspace and user.
+  // Productboard may ask for the workspace domain again, so another one is plausible.
+  const previousToken = ctx.lastTokens?.accessToken ?? ctx.currentAccessToken;
+  if (previousToken && !sameIdentity(previousToken, tokenResponse.access_token)) {
+    sendHtml(
+      res,
+      409,
+      "Different workspace or user",
+      "This approval was for a different Productboard workspace or user than your current sign-in, so it was not used. Your current sign-in is kept. You can close this tab."
+    );
+    failStep(
+      ctx,
+      createAuthError(
+        "denied",
+        "Ignored a Productboard approval for a different workspace or user than the current sign-in; keeping the current sign-in.",
         "restart_mcp"
       )
     );

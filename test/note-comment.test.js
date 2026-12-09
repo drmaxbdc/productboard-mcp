@@ -28,3 +28,27 @@ test("describeCommentError: other 404s and other statuses pass through unchanged
   const plain = new Error("boom");
   assert.equal(describeCommentError(plain), plain);
 });
+
+test("add_note_comment: an empty 204 response still reports the comment as posted (no TypeError, no retry bait)", async () => {
+  const { registerNoteTools } = await import("../build/tools/note-tools.js");
+  const { setAuthResolution } = await import("../build/api/client.js");
+  const handlers = {};
+  registerNoteTools({ tool: (name, _d, _s, handler) => { handlers[name] = handler; } });
+  setAuthResolution({
+    mode: "oauth",
+    getRole: () => "admin",
+    wouldUpgradeRequest: () => false,
+    pendingApprovalUrl: () => null,
+    async getBearer() { return "test-bearer"; },
+    async handleUnauthorized() { return null; },
+  });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(null, { status: 204 });
+  try {
+    const result = await handlers.add_note_comment({ noteId: "n1", content: "hi" });
+    assert.ok(!result.isError, JSON.stringify(result));
+    assert.deepEqual(JSON.parse(result.content[0].text), { id: null, noteId: "n1", posted: true });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
