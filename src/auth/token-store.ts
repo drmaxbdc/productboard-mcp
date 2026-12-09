@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createAuthError, type TokenFile, type AuthError } from "./types.js";
@@ -154,7 +154,14 @@ export async function quarantineTokens(deadRefreshToken: string): Promise<Quaran
   }
   if (movedRefreshToken !== deadRefreshToken) {
     try {
-      await fs.link(target, path); // fails if a tokens.json exists again: keep that one
+      // Both refuse to overwrite: if a tokens.json exists again, keep that one.
+      try {
+        await fs.link(target, path);
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") throw err;
+        // Filesystems without hard links (FAT, some network or container volumes).
+        await fs.copyFile(target, path, fsConstants.COPYFILE_EXCL);
+      }
       await fs.unlink(target);
     } catch { /* tokens.json was recreated meanwhile; leave both */ }
     return { status: "newer" };
