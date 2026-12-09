@@ -90,6 +90,12 @@ export interface AuthResolution {
    * of the upgrade request). Always false for PATs.
    */
   wouldUpgradeRequest(scope: string): boolean;
+  /**
+   * When a browser approval that would grant `scope` is in flight (startup upgrade
+   * or the role step of a first sign-in), the local URL that reopens its page;
+   * otherwise null. Always null for PATs.
+   */
+  pendingApprovalUrl(scope: string): string | null;
 }
 
 /**

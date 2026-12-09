@@ -230,6 +230,9 @@ function makePatResolution(token: string): AuthResolution {
       // PATs have no upgrade flow.
       return false;
     },
+    pendingApprovalUrl() {
+      return null;
+    },
   };
 }
 
@@ -245,6 +248,12 @@ function makeOauthResolution(): AuthResolution {
   // Bumped whenever an authorization flow swaps in a new grant (onTokens), so a
   // refresh of the previous grant that was already in flight cannot overwrite it.
   let grantGeneration = 0;
+  // Scopes requested by a browser approval that is in flight for a session that
+  // already works (startup upgrade or role step); null otherwise.
+  let approvalPending: readonly string[] | null = null;
+  const onApprovalPending = (scopes: readonly string[] | null): void => {
+    approvalPending = scopes;
+  };
 
   // Synchronously schedule the load-or-setup work. We don't await here so
   // the MCP initialize handshake can complete fast.
@@ -324,7 +333,8 @@ function makeOauthResolution(): AuthResolution {
       clientId: clientId!,
       clientSecret,
       callbackPort,
-      upgradeOnly: { scopes },
+      upgradeOnly: { scopes, grantedScope: base.scope, role },
+      onApprovalPending,
       onTokens: (t) => {
         // performOAuthSetup has already persisted `t`. Carry over the throttle stamp
         // (so a partial grant is not re-prompted on every start) and the original
@@ -389,6 +399,7 @@ function makeOauthResolution(): AuthResolution {
       clientSecret,
       callbackPort,
       fixedScopes,
+      onApprovalPending,
       // Baseline tokens become usable as soon as step 1 finishes, even while the
       // role step (step 2) is still pending in the browser.
       onTokens: (t) => {
@@ -459,6 +470,9 @@ function makeOauthResolution(): AuthResolution {
     wouldUpgradeRequest(scope: string) {
       if (!tokens) return false;
       return shouldAttemptUpgrade(tokens, new Date(), fixedScopes !== undefined)?.includes(scope) ?? false;
+    },
+    pendingApprovalUrl(scope: string) {
+      return approvalPending?.includes(scope) ? `http://127.0.0.1:${callbackPort}/` : null;
     },
   };
 }

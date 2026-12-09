@@ -34,7 +34,8 @@ The MCP requests only the scopes your Productboard role is allowed to hold. Prod
 
 1. **First approval (everyone).** The browser opens a local consent page with an **Allow delete operations (makers and admins only)** checkbox. The first approval requests the baseline scopes.
 2. **Role detection.** The role is read from the access token that comes back. Contributors are done after step 1.
-3. **Second approval (makers and admins).** You are redirected once more to approve your role's full set. If you decline or the page rejects it, the baseline token stays active, the MCP logs which scopes were not granted, and the startup upgrade does not ask again for 7 days. If you ticked "Allow delete operations" and Productboard rejected the request, delete `tokens.json` and sign in again without ticking it.
+3. **Second approval (makers and admins).** After the first approval a local page says that step 1 of 2 is done, lists the extra access your role allows and links to a second Productboard approval for it. Productboard may ask for your workspace domain again. The consent page warns about the two approvals up front, and if you close the tab, `http://127.0.0.1:7779/` reopens the step-2 page while the sign-in is still waiting. If you decline or the page rejects it, the baseline token stays active, the MCP logs which scopes were not granted, and the startup upgrade does not ask again for 7 days. If you ticked "Allow delete operations" and Productboard rejected the request, delete `tokens.json` and sign in again without ticking it.
+4. **Upgrade of an existing install.** When the stored sign-in lacks scopes your role should have (for example after updating from 2.1.x), the server opens a local page once that lists the missing access and links to Productboard. The current sign-in keeps working meanwhile; a tool that needs a missing scope says that the approval is waiting in your browser.
 
 | Role | Scopes requested |
 | --- | --- |
