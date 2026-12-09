@@ -119,7 +119,7 @@ Use the granular scope names (`members:read`, `members:pii:read`, `teams:read`);
 
 - [src/auth/types.ts](src/auth/types.ts) — types, role/scope helpers (`BASELINE_SCOPES`, `targetScopes`, `decodeTokenRole`), constants (timeouts, default port, PB endpoints, placeholder client_id)
 - [src/auth/token-store.ts](src/auth/token-store.ts) — read/atomic-write of tokens.json with `0600` perms
-- [src/auth/oauth-refresh.ts](src/auth/oauth-refresh.ts) — proactive + reactive refresh, retry/backoff, `invalid_grant` hard error
+- [src/auth/oauth-refresh.ts](src/auth/oauth-refresh.ts) — proactive + reactive refresh, retry/backoff, `invalid_grant` hard error; on `invalid_grant` the dead tokens.json is moved to `tokens.json.invalid` (`quarantineTokens()`, only if it still holds the rejected refresh token) so a restart runs a fresh sign-in
 - [src/auth/oauth-setup.ts](src/auth/oauth-setup.ts) — PKCE, local HTTP listener with `/`, `/start`, `/callback` routes, role-aware consent page (delete checkbox), second approval, browser launch
 - [src/auth/oauth-register.ts](src/auth/oauth-register.ts) — RFC 7591 Dynamic Client Registration (404 on `app.productboard.com`; see above). `registerClient()` POSTs to PB's `/oauth2/register`; `readRegistration()` / `writeRegistration()` for the per-install `registration.json` persistence
 - [src/auth/resolver.ts](src/auth/resolver.ts) — priority tree, env-var validation, startup scope upgrade, `getRole()`, exposes `createAuthResolution()`

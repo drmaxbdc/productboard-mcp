@@ -1,4 +1,4 @@
-import { readTokens, writeTokensAtomic } from "./token-store.js";
+import { getTokenPath, quarantineTokens, readTokens, writeTokensAtomic } from "./token-store.js";
 import {
   createAuthError,
   decodeTokenRole,
@@ -129,11 +129,9 @@ async function performRefresh(current: TokenFile): Promise<TokenFile> {
       throw createAuthError(
         "expired",
         `OAuth refresh token has expired or was revoked. ${detail}\n\n` +
-          `To recover:\n` +
-          `  1. Restart this MCP server (in Claude Code: /mcp → reconnect)\n` +
-          `  2. A new browser-based authorization flow will start automatically\n` +
-          `  3. After you authorize, tools will work again\n\n` +
-          `If this happens unexpectedly, your tokens may have been revoked by a workspace admin.`,
+          (await invalidGrantRecovery(current.refreshToken)) +
+          `\n\nThis happens when the grant was revoked by a workspace admin, or when the same tokens.json ` +
+          `was used by another copy of the MCP server (Productboard replaces the refresh token on every refresh).`,
         "restart_mcp"
       );
     }
@@ -199,3 +197,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+
+/**
+ * Recovery text for a dead refresh token. Moves the dead tokens.json aside so a
+ * restart really starts a fresh sign-in (a restart alone would load the same
+ * grant and fail again), unless another process has already stored a newer one.
+ */
+async function invalidGrantRecovery(deadRefreshToken: string): Promise<string> {
+  const restart = `Restart this MCP server (in Claude Code: /mcp → reconnect); a new browser sign-in starts automatically.`;
+  try {
+    const result = await quarantineTokens(deadRefreshToken);
+    if (result.status === "moved") return `The stored sign-in was moved to ${result.path}. ${restart}`;
+    if (result.status === "newer") {
+      return `Another copy of the MCP server has stored a newer sign-in. Restart this MCP server (in Claude Code: /mcp → reconnect) to use it.`;
+    }
+    return restart;
+  } catch (err: unknown) {
+    return (
+      `Could not move the stored sign-in aside (${(err as Error).message}). ` +
+      `Delete ${getTokenPath()} and restart this MCP server (in Claude Code: /mcp → reconnect) to sign in again.`
+    );
+  }
+}

@@ -124,3 +124,25 @@ export async function deleteTokens(): Promise<void> {
   }
 }
 
+
+export type QuarantineResult =
+  | { status: "moved"; path: string }
+  | { status: "absent" }
+  | { status: "newer" };
+
+/**
+ * Move tokens.json aside to `<path>.invalid` after Productboard rejected its
+ * refresh token (invalid_grant), so the next start runs a fresh sign-in instead
+ * of loading the dead grant again. Only moves the file while it still holds
+ * `deadRefreshToken`: if another process has meanwhile written a newer grant,
+ * that grant is kept ("newer"). Throws on filesystem errors.
+ */
+export async function quarantineTokens(deadRefreshToken: string): Promise<QuarantineResult> {
+  const path = getTokenPath();
+  const onDisk = await readTokens();
+  if (!onDisk) return { status: "absent" };
+  if (onDisk.refreshToken !== deadRefreshToken) return { status: "newer" };
+  const target = `${path}.invalid`;
+  await fs.rename(path, target);
+  return { status: "moved", path: target };
+}

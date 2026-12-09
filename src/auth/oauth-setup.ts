@@ -672,7 +672,11 @@ async function handleCallback(
   };
 
   const role = decodeTokenRole(tokenResponse.access_token);
-  process.stderr.write(`[productboard-mcp] OAuth authorization step ${ctx.stepNumber} granted (role=${role}).\n`);
+  process.stderr.write(
+    ctx.mode === "upgrade"
+      ? `[productboard-mcp] Scope upgrade granted (role=${role}).\n`
+      : `[productboard-mcp] OAuth authorization step ${ctx.stepNumber} granted (role=${role}).\n`
+  );
 
   if (role === "viewer") {
     // Viewers cannot read feedback via the API, so no tool would work. Do not persist.
