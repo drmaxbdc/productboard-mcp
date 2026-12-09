@@ -137,5 +137,5 @@ test("renderUpgradePage: lists only the scopes passed and links to the authorize
   assert.match(html, /<li>list workspace members \(members:read\)<\/li>/);
   assert.doesNotMatch(html, /entities:write/);
   assert.ok(html.includes(AUTH_URL.replaceAll("&", "&amp;")));
-  assert.doesNotMatch(renderUpgradePage("unknown", ["members:read"], AUTH_URL), /<strong>unknown<\/strong>/);
+  assert.doesNotMatch(renderUpgradePage("unknown", ["members:read"], AUTH_URL), /\(unknown\)/);
 });

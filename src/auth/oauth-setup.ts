@@ -416,14 +416,20 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, ctx: FlowConte
 }
 
 const PAGE_STYLE = `
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 560px; margin: 4em auto; padding: 0 1em; color: #222; }
-    h1 { font-size: 1.4em; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 560px; margin: 4em auto; padding: 0 1em; color: #222; line-height: 1.45; }
+    h1 { font-size: 1.6em; margin: 0.2em 0 0.4em; }
     label { display: block; margin: 1.2em 0; }
-    button, a.button { display: inline-block; background: #1f6feb; color: white; border: 0; padding: 0.7em 1.4em; border-radius: 6px; font-size: 1em; cursor: pointer; text-decoration: none; }
+    button, a.button { display: inline-block; background: #1f6feb; color: white; border: 0; padding: 0.8em 1.6em; border-radius: 8px; font-size: 1.1em; font-weight: 600; cursor: pointer; text-decoration: none; }
     button:hover, a.button:hover { background: #1a5fce; }
-    .box { background: #eef5ff; border: 1px solid #c4dafc; border-radius: 6px; padding: 0.8em 1.1em; margin: 1.2em 0; }
-    .box ol, .box ul { margin: 0.5em 0; padding-left: 1.3em; }
-    .note { color: #666; font-size: 0.9em; margin-top: 1.5em; }
+    .box { background: #eef5ff; border: 1px solid #c4dafc; border-radius: 8px; padding: 0.9em 1.1em; margin: 1.2em 0; overflow: hidden; }
+    .callout { float: right; margin: 0 0 0.2em 1em; padding-left: 1em; border-left: 2px solid #c4dafc; text-align: center; color: #1f6feb; }
+    .callout-label { display: block; font-size: 0.72em; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+    .callout-big { display: block; font-size: 4.4em; font-weight: 800; line-height: 1; }
+    .eyebrow { color: #1a7f37; font-weight: 700; margin: 0; }
+    .lead { font-size: 1.25em; margin: 0.2em 0 0.6em; }
+    .small { color: #666; font-size: 0.85em; }
+    .small ul { margin: 0.3em 0 0.6em; padding-left: 1.2em; }
+    .note { color: #666; font-size: 0.85em; margin-top: 1.5em; }
   `;
 
 function pageShell(title: string, body: string): string {
@@ -456,12 +462,9 @@ export function renderConsentPage(allowDeleteDefault: boolean): string {
     "Sign in to Productboard",
     `  <h1>Sign in to Productboard</h1>
   <div class="box">
-    <strong>Makers and admins approve twice in a row the first time.</strong>
-    <ol>
-      <li>Productboard first asks for basic access: read features and feedback, create feedback and comments, members and teams.</li>
-      <li>You then come back to a page here and continue to a second Productboard approval for the extra access your role allows (editing features, analytics for admins, deletes if ticked below).</li>
-    </ol>
-    Productboard may ask for your workspace domain both times. Contributors approve once.
+    <div class="callout"><span class="callout-label">Makers &amp; admins</span><span class="callout-big">2×</span></div>
+    <p class="lead"><strong>Makers and admins approve twice in a row.</strong></p>
+    <p class="small">First basic access, then the extra access your role allows. Productboard may ask for your workspace domain both times. Contributors approve once.</p>
   </div>
   <form method="POST" action="/start">
     <label>
@@ -478,27 +481,31 @@ export function renderConsentPage(allowDeleteDefault: boolean): string {
 export function renderRoleStepPage(role: PbRole, missing: readonly string[], authorizeUrl: string): string {
   return pageShell(
     "Step 1 of 2 complete",
-    `  <h1>Step 1 of 2 complete ✓</h1>
-  <p>Basic access is granted; your MCP client can already use it.</p>
-  <div class="box">
-    Your Productboard role (<strong>${escapeHtml(role)}</strong>) allows more. Approve it in a second Productboard step:
+    `  <p class="eyebrow">Step 1 of 2 complete ✓</p>
+  <h1>One more approval</h1>
+  <p class="lead">Your role (<strong>${escapeHtml(role)}</strong>) allows more. Approve it in Productboard.</p>
+  <p><a class="button" href="${escapeHtml(authorizeUrl)}">Continue to step 2 of 2 →</a></p>
+  <div class="small">
+    <p>Basic access already works in your MCP client. Step 2 adds:</p>
     ${scopeList(missing)}
-  </div>
-  <p><a class="button" href="${escapeHtml(authorizeUrl)}">Continue to Productboard (step 2 of 2) →</a></p>
-  <p class="note">Productboard may ask for your workspace domain again. If you skip this step, the MCP server keeps working with basic access and asks again on the first start after 7 days.</p>`
+    <p>Productboard may ask for your workspace domain again. If you skip this step, the MCP server keeps working with basic access and asks again on the first start after 7 days.</p>
+  </div>`
   );
 }
 
 /** Page opened by the startup scope upgrade. Pure. */
 export function renderUpgradePage(role: PbRole, missing: readonly string[], authorizeUrl: string): string {
-  const roleText = role === "unknown" ? "Your Productboard role" : `Your Productboard role (<strong>${escapeHtml(role)}</strong>)`;
+  const roleText = role === "unknown" ? "Your Productboard role" : `Your Productboard role (${escapeHtml(role)})`;
   return pageShell(
     "Productboard MCP needs additional access",
     `  <h1>Productboard MCP needs additional access</h1>
-  <p>Your current sign-in keeps working. ${roleText} allows access that your stored sign-in does not include (for example after an update of the MCP server):</p>
-  <div class="box">${scopeList(missing)}</div>
+  <p class="lead">Approve it once in Productboard. Your current sign-in keeps working.</p>
   <p><a class="button" href="${escapeHtml(authorizeUrl)}">Continue to Productboard →</a></p>
-  <p class="note">Productboard may ask for your workspace domain. If you skip this, the MCP server keeps working with your current access and asks again on the first start after 7 days.</p>`
+  <div class="small">
+    <p>${roleText} allows access that your stored sign-in does not include (for example after an update of the MCP server):</p>
+    ${scopeList(missing)}
+    <p>Productboard may ask for your workspace domain. If you skip this, the MCP server keeps working with your current access and asks again on the first start after 7 days.</p>
+  </div>`
   );
 }
 
