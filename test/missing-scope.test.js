@@ -38,8 +38,8 @@ test("describeMissingScope: delete scope without opt-in -> delete tokens.json an
 
 test("describeMissingScope: fixed scopes -> add the scope to PRODUCTBOARD_OAUTH_SCOPES", () => {
   const msg = describeMissingScope("teams:read", "oauth", "admin", { fixedScopes: true });
-  assert.match(msg, /Add teams:read to PRODUCTBOARD_OAUTH_SCOPES and restart/);
-  assert.doesNotMatch(msg, /tokens\.json/);
+  // The stored grant is reused on restart, so the fixed scopes need a fresh sign-in.
+  assert.match(msg, /Add teams:read to PRODUCTBOARD_OAUTH_SCOPES, then delete .*tokens\.json and restart/);
 });
 
 test("describeMissingScope: fixed scopes do not hide that the role cannot hold the scope", () => {
@@ -173,13 +173,14 @@ test("describeMissingScope: maker missing analytics:read is pointed to PRODUCTBO
     /PRODUCTBOARD_OAUTH_SCOPES="entities:read notes:read notes:write members:read members:pii:read teams:read entities:write analytics:read"/
   );
   assert.match(msg, /role detection and automatic scope upgrades are off/);
+  assert.match(msg, /delete .*tokens\.json and restart/);
   assert.match(msg, /not allowed for role maker/);
   assert.doesNotMatch(msg, /does not allow analytics:read, so this tool is unavailable/);
 });
 
 test("describeMissingScope: maker with PRODUCTBOARD_OAUTH_SCOPES set is told to add analytics:read there", () => {
   const msg = describeMissingScope("analytics:read", "oauth", "maker", { fixedScopes: true });
-  assert.match(msg, /Add analytics:read to PRODUCTBOARD_OAUTH_SCOPES and restart/);
+  assert.match(msg, /Add analytics:read to PRODUCTBOARD_OAUTH_SCOPES, then delete .*tokens\.json and restart/);
   assert.doesNotMatch(msg, /role detection/);
 });
 

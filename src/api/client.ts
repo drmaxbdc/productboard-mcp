@@ -85,15 +85,18 @@ export function describeMissingScope(
   const roleCanHold = targetScopes(role, { allowDelete: true }).includes(scope);
   const unverified = UNVERIFIED_ROLE_SCOPES[role]?.includes(scope) ?? false;
   if (unverified) {
+    // The stored grant is reused on restart, so new fixed scopes only take effect
+    // after a fresh sign-in: tokens.json has to go.
+    const resignIn = `then delete ${getTokenPath()} and restart the MCP server to sign in with those scopes.`;
     const tryIt = restart.fixedScopes
-      ? `Add ${scope} to PRODUCTBOARD_OAUTH_SCOPES and restart the MCP server.`
+      ? `Add ${scope} to PRODUCTBOARD_OAUTH_SCOPES, ${resignIn}`
       : `To try it, set PRODUCTBOARD_OAUTH_SCOPES="${[...targetScopes(role, { allowDelete: false }), scope].join(" ")}" ` +
-        `(add entities:delete notes:delete if you use deletes) and restart the MCP server. ` +
+        `(add entities:delete notes:delete if you use deletes), ${resignIn} ` +
         `While it is set, role detection and automatic scope upgrades are off.`;
     return (
       `${prefix}. This server does not request ${scope} for the ${role} role by default, because it is not verified ` +
       `that Productboard lets that role hold it. ${tryIt} If Productboard then shows "Scopes … are not allowed for role ${role}", ` +
-      `your role does not allow ${scope}; remove it from PRODUCTBOARD_OAUTH_SCOPES again.`
+      `your role does not allow ${scope}: remove it from PRODUCTBOARD_OAUTH_SCOPES and restart to sign in again.`
     );
   }
   if (role !== "unknown" && !roleCanHold) {
@@ -105,7 +108,7 @@ export function describeMissingScope(
   if (restart.fixedScopes) {
     return (
       `${prefix}. PRODUCTBOARD_OAUTH_SCOPES fixes the requested scopes. ` +
-      `Add ${scope} to PRODUCTBOARD_OAUTH_SCOPES and restart the MCP server.`
+      `Add ${scope} to PRODUCTBOARD_OAUTH_SCOPES, then delete ${getTokenPath()} and restart the MCP server to sign in with those scopes.`
     );
   }
   if (role === "unknown" && !BASELINE_SCOPES.includes(scope)) {
