@@ -93,7 +93,7 @@ test("forceRefresh: a 400 that is not invalid_grant (e.g. gateway HTML) keeps to
   await withTokenPath(async (path) => {
     await writeTokensAtomic(tokenFile("still-valid"));
     const realFetch = globalThis.fetch;
-    for (const body of ["<html>Bad Request</html>", JSON.stringify({ error: "invalid_request" })]) {
+    for (const body of ["<html>Bad Request refresh_token=secret</html>", JSON.stringify({ error: "invalid_request" })]) {
       globalThis.fetch = async () => new Response(body, { status: 400 });
       try {
         await assert.rejects(
@@ -101,6 +101,7 @@ test("forceRefresh: a 400 that is not invalid_grant (e.g. gateway HTML) keeps to
           (err) => {
             assert.match(err.message, /refresh was rejected \(HTTP 400/);
             assert.doesNotMatch(err.message, /moved to/);
+            assert.doesNotMatch(err.message, /refresh_token=secret/);
             return true;
           }
         );

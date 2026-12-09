@@ -115,7 +115,9 @@ async function performRefresh(current: TokenFile): Promise<TokenFile> {
         code = typeof errBody.error === "string" ? errBody.error : "";
         detail = errBody.error_description || errBody.error || "(no detail)";
       } catch {
-        detail = rawBody || "(no body)";
+        // Non-JSON body (e.g. a gateway page): never echo it. The request carried the
+        // refresh token and client secret, and a gateway could reflect them.
+        detail = rawBody ? `(non-JSON body, ${rawBody.length} chars suppressed)` : "(no body)";
       }
 
       if (code === "invalid_client") {
