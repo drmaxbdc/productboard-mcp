@@ -61,7 +61,7 @@ export function describeMissingScope(
   scope: string,
   mode: "pat" | "oauth",
   role: PbRole,
-  restart: { wouldUpgradeRequest?: boolean; fixedScopes?: boolean } = {}
+  restart: { wouldUpgradeRequest?: boolean; fixedScopes?: boolean; pendingApprovalUrl?: string | null } = {}
 ): string {
   if (mode === "pat") {
     // PATs are not scope-limited: a missing scope means the owner's role or
@@ -73,6 +73,12 @@ export function describeMissingScope(
     );
   }
   const prefix = `Productboard rejected the request: the current authorization is missing the required scope ${scope}`;
+  if (restart.pendingApprovalUrl) {
+    return (
+      `${prefix}. A Productboard approval that adds ${scope} is waiting in your browser. ` +
+      `Approve it there (if you closed the tab, open ${restart.pendingApprovalUrl}), then retry this tool call.`
+    );
+  }
   if (restart.wouldUpgradeRequest) {
     return `${prefix}. Restart the MCP server; it will ask you to approve ${scope} in the browser.`;
   }
@@ -133,6 +139,7 @@ async function handleResponse<T>(response: Response): Promise<T> {
       const r = requireResolution();
       message = describeMissingScope(scope, r.mode, r.getRole(), {
         wouldUpgradeRequest: r.wouldUpgradeRequest(scope),
+        pendingApprovalUrl: r.pendingApprovalUrl(scope),
         fixedScopes: r.mode === "oauth" && resolveFixedScopes() !== undefined,
       });
     } else if (body.errors?.length) {

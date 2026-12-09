@@ -15,6 +15,7 @@ import {
   SETUP_TIMEOUT_MS,
   targetScopes,
   type AuthError,
+  type PbRole,
   type TokenFile,
 } from "./types.js";
 
@@ -41,10 +42,37 @@ export interface SetupOptions {
   onTokens?: (t: TokenFile) => void;
   /**
    * Scope-upgrade mode for an existing session: skips the consent page and the
-   * baseline step and opens Productboard with exactly these scopes. Never rejects:
-   * a timeout or failure resolves with `null`.
+   * baseline step. The browser opens a local page that explains the request and
+   * links to Productboard with exactly `scopes`. `grantedScope` (the current grant)
+   * and `role` only shape that page. Never rejects: a timeout or failure resolves
+   * with `null`.
    */
-  upgradeOnly?: { scopes: string[] };
+  upgradeOnly?: { scopes: string[]; grantedScope?: string; role?: PbRole };
+  /**
+   * Called with the requested scopes when a browser approval starts that extends a
+   * session which already works (the startup upgrade, or the role step after
+   * step 1), and with `null` once the flow settles. Lets the resolver tell a 403
+   * caller that the missing scope is waiting for approval.
+   */
+  onApprovalPending?: (scopes: readonly string[] | null) => void;
+}
+
+const SCOPE_LABELS: Record<string, string> = {
+  "entities:read": "read features and other entities",
+  "entities:write": "create and edit features and other entities",
+  "entities:delete": "delete features and other entities",
+  "notes:read": "read feedback",
+  "notes:write": "create and edit feedback, add comments",
+  "notes:delete": "delete feedback",
+  "analytics:read": "read member activity analytics",
+  "members:read": "list workspace members",
+  "members:pii:read": "see member names and emails",
+  "teams:read": "list teams",
+};
+
+/** Human-readable list items for scopes, e.g. "list teams (teams:read)". Pure. */
+export function describeScopes(scopes: readonly string[]): string[] {
+  return scopes.map((s) => (SCOPE_LABELS[s] ? `${SCOPE_LABELS[s]} (${s})` : s));
 }
 
 /**
@@ -175,6 +203,7 @@ export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile |
       rejectFlow(err);
     },
     restartTimeout: armTimeout,
+    onApprovalPending: opts.onApprovalPending,
   };
 
   const server: Server = createServer((req, res) => handleRequest(req, res, ctx));
@@ -203,9 +232,19 @@ export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile |
     throw bindError;
   }
 
-  // Open browser. Fixed/upgrade mode goes straight to PB; interactive shows the consent page.
+  // Open browser. Fixed mode goes straight to PB; interactive shows the consent page
+  // and upgrade mode a local page that explains the request before linking to PB.
+  if (mode === "upgrade") {
+    const up = opts.upgradeOnly!;
+    ctx.resumeHtml = renderUpgradePage(
+      up.role ?? "unknown",
+      up.grantedScope !== undefined ? missingScopes(up.grantedScope, up.scopes) : up.scopes,
+      authorizeUrlForStep(ctx, ctx.step)
+    );
+    opts.onApprovalPending?.(up.scopes);
+  }
   const initialUrl =
-    mode === "interactive" ? `http://127.0.0.1:${port}/` : authorizeUrlForStep(ctx, ctx.step);
+    mode === "fixed" ? authorizeUrlForStep(ctx, ctx.step) : `http://127.0.0.1:${port}/`;
 
   const browserOpened = await tryOpenBrowser(initialUrl);
   if (!browserOpened) {
@@ -221,6 +260,7 @@ export async function performOAuthSetup(opts: SetupOptions): Promise<TokenFile |
   try {
     return await flowPromise;
   } finally {
+    opts.onApprovalPending?.(null);
     clearTimeout(timeoutHandle);
     // Browsers default to keep-alive on the OAuth callback. server.close() alone
     // would wait for those idle sockets to time out before emitting 'close',
@@ -248,6 +288,12 @@ interface FlowContext {
   succeed: (tokens: TokenFile | null) => void;
   fail: (err: AuthError) => void;
   restartTimeout: () => void;
+  onApprovalPending?: (scopes: readonly string[] | null) => void;
+  /**
+   * Page served on GET / once a step that links to Productboard is waiting (role
+   * step or upgrade), so a closed tab can be reopened. Unset before that.
+   */
+  resumeHtml?: string;
 }
 
 function hasDeleteScope(scopes: readonly string[]): boolean {
@@ -343,9 +389,15 @@ function onTimeout(ctx: FlowContext, timeoutMs: number): void {
 function handleRequest(req: IncomingMessage, res: ServerResponse, ctx: FlowContext): void {
   const url = new URL(req.url ?? "/", `http://127.0.0.1`);
 
-  if (ctx.mode === "interactive" && req.method === "GET" && url.pathname === "/") {
-    serveConsentPage(res, ctx.allowDeleteDefault);
-    return;
+  if (req.method === "GET" && url.pathname === "/") {
+    if (ctx.resumeHtml && !ctx.settled) {
+      sendPage(res, 200, ctx.resumeHtml);
+      return;
+    }
+    if (ctx.mode === "interactive") {
+      serveConsentPage(res, ctx.allowDeleteDefault);
+      return;
+    }
   }
 
   if (ctx.mode === "interactive" && req.method === "POST" && url.pathname === "/start") {
@@ -363,23 +415,54 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, ctx: FlowConte
   res.end("Not found");
 }
 
-function serveConsentPage(res: ServerResponse, allowDeleteDefault: boolean): void {
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Sign in to Productboard</title>
-  <style>
+const PAGE_STYLE = `
     body { font-family: system-ui, -apple-system, sans-serif; max-width: 560px; margin: 4em auto; padding: 0 1em; color: #222; }
     h1 { font-size: 1.4em; }
     label { display: block; margin: 1.2em 0; }
-    button { background: #1f6feb; color: white; border: 0; padding: 0.7em 1.4em; border-radius: 6px; font-size: 1em; cursor: pointer; }
-    button:hover { background: #1a5fce; }
+    button, a.button { display: inline-block; background: #1f6feb; color: white; border: 0; padding: 0.7em 1.4em; border-radius: 6px; font-size: 1em; cursor: pointer; text-decoration: none; }
+    button:hover, a.button:hover { background: #1a5fce; }
+    .box { background: #eef5ff; border: 1px solid #c4dafc; border-radius: 6px; padding: 0.8em 1.1em; margin: 1.2em 0; }
+    .box ol, .box ul { margin: 0.5em 0; padding-left: 1.3em; }
     .note { color: #666; font-size: 0.9em; margin-top: 1.5em; }
-  </style>
+  `;
+
+function pageShell(title: string, body: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>${escapeHtml(title)}</title>
+  <style>${PAGE_STYLE}</style>
 </head>
 <body>
-  <h1>Sign in to Productboard</h1>
+${body}
+</body>
+</html>`;
+}
+
+function sendPage(res: ServerResponse, status: number, html: string): void {
+  res.statusCode = status;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.end(html);
+}
+
+function scopeList(scopes: readonly string[]): string {
+  return `<ul>${describeScopes(scopes).map((d) => `<li>${escapeHtml(d)}</li>`).join("")}</ul>`;
+}
+
+/** Consent page (interactive step 1). Pure. */
+export function renderConsentPage(allowDeleteDefault: boolean): string {
+  return pageShell(
+    "Sign in to Productboard",
+    `  <h1>Sign in to Productboard</h1>
+  <div class="box">
+    <strong>Makers and admins approve twice in a row the first time.</strong>
+    <ol>
+      <li>Productboard first asks for basic access: read features and feedback, create feedback and comments, members and teams.</li>
+      <li>You then come back to a page here and continue to a second Productboard approval for the extra access your role allows (editing features, analytics for admins, deletes if ticked below).</li>
+    </ol>
+    Productboard may ask for your workspace domain both times. Contributors approve once.
+  </div>
   <form method="POST" action="/start">
     <label>
       <input type="checkbox" name="allowDelete" value="1"${allowDeleteDefault ? " checked" : ""}>
@@ -387,12 +470,40 @@ function serveConsentPage(res: ServerResponse, allowDeleteDefault: boolean): voi
     </label>
     <button type="submit">Continue to Productboard →</button>
   </form>
-  <p class="note">Your Productboard role is detected automatically. Makers and admins are asked to approve twice the first time. If Productboard shows "Scopes … are not allowed for role …", return to your MCP client — your session will continue with baseline access (read, feedback write, members and teams). Viewers are not supported.</p>
-</body>
-</html>`;
-  res.statusCode = 200;
-  res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.end(html);
+  <p class="note">Your Productboard role is detected automatically. If Productboard shows "Scopes … are not allowed for role …", return to your MCP client — your session will continue with baseline access (read, feedback write, members and teams). Viewers are not supported.</p>`
+  );
+}
+
+/** Page between step 1 and the role step: explains the second approval. Pure. */
+export function renderRoleStepPage(role: PbRole, missing: readonly string[], authorizeUrl: string): string {
+  return pageShell(
+    "Step 1 of 2 complete",
+    `  <h1>Step 1 of 2 complete ✓</h1>
+  <p>Basic access is granted; your MCP client can already use it.</p>
+  <div class="box">
+    Your Productboard role (<strong>${escapeHtml(role)}</strong>) allows more. Approve it in a second Productboard step:
+    ${scopeList(missing)}
+  </div>
+  <p><a class="button" href="${escapeHtml(authorizeUrl)}">Continue to Productboard (step 2 of 2) →</a></p>
+  <p class="note">Productboard may ask for your workspace domain again. If you skip this step, the MCP server keeps working with basic access and asks again on the first start after 7 days.</p>`
+  );
+}
+
+/** Page opened by the startup scope upgrade. Pure. */
+export function renderUpgradePage(role: PbRole, missing: readonly string[], authorizeUrl: string): string {
+  const roleText = role === "unknown" ? "Your Productboard role" : `Your Productboard role (<strong>${escapeHtml(role)}</strong>)`;
+  return pageShell(
+    "Productboard MCP needs additional access",
+    `  <h1>Productboard MCP needs additional access</h1>
+  <p>Your current sign-in keeps working. ${roleText} allows access that your current authorization does not include:</p>
+  <div class="box">${scopeList(missing)}</div>
+  <p><a class="button" href="${escapeHtml(authorizeUrl)}">Continue to Productboard →</a></p>
+  <p class="note">This happens once after an update of the MCP server. Productboard may ask for your workspace domain. If you skip this, the MCP server keeps working with your current access and asks again on the first start after 7 days.</p>`
+  );
+}
+
+function serveConsentPage(res: ServerResponse, allowDeleteDefault: boolean): void {
+  sendPage(res, 200, renderConsentPage(allowDeleteDefault));
 }
 
 async function handleStartPost(
@@ -624,9 +735,15 @@ async function handleCallback(
     ctx.stepNumber = 2;
     ctx.restartTimeout();
     process.stderr.write(`[productboard-mcp] Requesting additional access for role=${role}.\n`);
-    res.statusCode = 302;
-    res.setHeader("Location", authorizeUrlForStep(ctx, ctx.step));
-    res.end();
+    // An explanatory page instead of a silent redirect, so the second Productboard
+    // approval does not come as a surprise. GET / serves it again if the tab closes.
+    ctx.resumeHtml = renderRoleStepPage(
+      role,
+      missingScopes(tokens.scope, nextScopes),
+      authorizeUrlForStep(ctx, ctx.step)
+    );
+    ctx.onApprovalPending?.(nextScopes);
+    sendPage(res, 200, ctx.resumeHtml);
     return;
   }
 

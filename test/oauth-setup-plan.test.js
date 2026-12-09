@@ -1,7 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BASELINE_SCOPES, targetScopes } from "../build/auth/types.js";
-import { baselineFallbackNotice, classifyCallback, planNextStep } from "../build/auth/oauth-setup.js";
+import {
+  baselineFallbackNotice,
+  classifyCallback,
+  describeScopes,
+  planNextStep,
+  renderConsentPage,
+  renderRoleStepPage,
+  renderUpgradePage,
+} from "../build/auth/oauth-setup.js";
 
 function fakeJwt(payload) {
   const seg = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -96,4 +104,38 @@ test("baselineFallbackNotice: delete scopes requested -> advises signing in with
     "Role upgrade not completed; continuing with baseline access (missing: entities:write entities:delete notes:delete). " +
       'If Productboard rejected the request, sign in again without ticking "Allow delete operations" (delete tokens.json and restart).'
   );
+});
+
+const AUTH_URL = "https://app.productboard.com/oauth2/authorize?response_type=code&scope=entities%3Awrite&state=abc";
+
+test("describeScopes: known scopes get a label with the scope name, unknown ones pass through", () => {
+  assert.deepEqual(describeScopes(["teams:read", "x:y"]), ["list teams (teams:read)", "x:y"]);
+});
+
+test("renderConsentPage: warns that makers and admins approve twice and may re-enter the workspace domain", () => {
+  const html = renderConsentPage(false);
+  assert.match(html, /approve twice in a row/);
+  assert.match(html, /workspace domain both times/);
+  assert.match(html, /name="allowDelete" value="1">/);
+  assert.match(renderConsentPage(true), /name="allowDelete" value="1" checked>/);
+});
+
+test("renderRoleStepPage: explains step 2, lists the extra access and links to the authorize URL (HTML-escaped)", () => {
+  const html = renderRoleStepPage("admin", ["entities:write", "analytics:read"], AUTH_URL);
+  assert.match(html, /Step 1 of 2 complete/);
+  assert.match(html, /<strong>admin<\/strong>/);
+  assert.match(html, /<li>create and edit features and other entities \(entities:write\)<\/li>/);
+  assert.match(html, /<li>read member activity analytics \(analytics:read\)<\/li>/);
+  assert.ok(html.includes(`href="${AUTH_URL.replaceAll("&", "&amp;")}"`));
+  assert.ok(!html.includes(`href="${AUTH_URL}"`));
+});
+
+test("renderUpgradePage: lists only the scopes passed and links to the authorize URL", () => {
+  const html = renderUpgradePage("maker", ["members:read"], AUTH_URL);
+  assert.match(html, /needs additional access/);
+  assert.match(html, /current sign-in keeps working/);
+  assert.match(html, /<li>list workspace members \(members:read\)<\/li>/);
+  assert.doesNotMatch(html, /entities:write/);
+  assert.ok(html.includes(AUTH_URL.replaceAll("&", "&amp;")));
+  assert.doesNotMatch(renderUpgradePage("unknown", ["members:read"], AUTH_URL), /<strong>unknown<\/strong>/);
 });

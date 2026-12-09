@@ -60,11 +60,12 @@ test("describeMissingScope: unknown OAuth role says the role could not be determ
   assert.match(msg, /could not be determined/i);
 });
 
-function stubResolution(mode, role, wouldUpgrade = false) {
+function stubResolution(mode, role, wouldUpgrade = false, approvalUrl = null) {
   setAuthResolution({
     mode,
     getRole: () => role,
     wouldUpgradeRequest: () => wouldUpgrade,
+    pendingApprovalUrl: () => approvalUrl,
     async getBearer() {
       return "test-bearer";
     },
@@ -125,6 +126,40 @@ test("apiRequest: 403 with other error code or unparseable detail keeps generic 
     await assert.rejects(() => apiRequest("GET", "/x"), (err) => err.message === "Nope");
     stubFetch(403, { errors: [{ code: "access.missing_scope", detail: "Scope missing" }] });
     await assert.rejects(() => apiRequest("GET", "/x"), (err) => err.message === "Scope missing");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("describeMissingScope: an approval for the scope is waiting in the browser -> approve it, not delete tokens.json", () => {
+  // The startup upgrade stamps lastUpgradeAttemptAt before the browser opens, so
+  // wouldUpgradeRequest is false while the approval is pending.
+  const msg = describeMissingScope("members:read", "oauth", "admin", {
+    wouldUpgradeRequest: false,
+    pendingApprovalUrl: "http://127.0.0.1:7779/",
+  });
+  assert.match(msg, /approval that adds members:read is waiting in your browser/);
+  assert.match(msg, /http:\/\/127\.0\.0\.1:7779\//);
+  assert.match(msg, /retry this tool call/);
+  assert.doesNotMatch(msg, /tokens\.json/);
+  assert.doesNotMatch(msg, /Restart/);
+});
+
+test("apiRequest: 403 access.missing_scope asks the resolution whether an approval is pending", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    stubResolution("oauth", "admin", false, "http://127.0.0.1:7779/");
+    stubFetch(403, {
+      errors: [{ code: "access.missing_scope", detail: "Missing required scope members:read", title: "Missing Required Scope" }],
+    });
+    await assert.rejects(
+      () => apiRequest("GET", "/members"),
+      (err) => {
+        assert.match(err.message, /waiting in your browser/);
+        assert.doesNotMatch(err.message, /tokens\.json/);
+        return true;
+      }
+    );
   } finally {
     globalThis.fetch = realFetch;
   }
