@@ -333,7 +333,7 @@ function makeOauthResolution(): AuthResolution {
       clientId: clientId!,
       clientSecret,
       callbackPort,
-      upgradeOnly: { scopes, grantedScope: base.scope, role },
+      upgradeOnly: { scopes, grantedScope: base.scope, role, currentAccessToken: base.accessToken },
       onApprovalPending,
       onTokens: (t) => {
         // performOAuthSetup has already persisted `t`. Carry over the throttle stamp
@@ -344,6 +344,12 @@ function makeOauthResolution(): AuthResolution {
           createdAt: base.createdAt,
           lastUpgradeAttemptAt: base.lastUpgradeAttemptAt,
         };
+        const lost = missingScopes(t.scope, base.scope.split(/\s+/).filter((s) => s && !REPLACED_LEGACY_SCOPES.includes(s)));
+        if (lost.length > 0) {
+          process.stderr.write(
+            `[productboard-mcp] Warning: the upgraded grant lacks scopes the previous one had: ${lost.join(" ")}.\n`
+          );
+        }
         tokens = merged;
         grantGeneration++;
         void persistQuietly(merged);

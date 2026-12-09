@@ -3,3 +3,6 @@ build/
 *.js.map
 .env
 .claude/settings.local.json
+
+.DS_Store
+.playwright-mcp/
