@@ -499,7 +499,7 @@ export function renderUpgradePage(role: PbRole, missing: readonly string[], auth
   return pageShell(
     "Productboard MCP needs additional access",
     `  <h1>Productboard MCP needs additional access</h1>
-  <p class="lead">Approve it once in Productboard. Your current sign-in keeps working.</p>
+  <p class="lead">Approve the extra access once in Productboard. Your current sign-in keeps working.</p>
   <p><a class="button" href="${escapeHtml(authorizeUrl)}">Continue to Productboard →</a></p>
   <div class="small">
     <p>${roleText} allows access that your stored sign-in does not include (for example after an update of the MCP server):</p>
