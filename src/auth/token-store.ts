@@ -144,5 +144,20 @@ export async function quarantineTokens(deadRefreshToken: string): Promise<Quaran
   if (onDisk.refreshToken !== deadRefreshToken) return { status: "newer" };
   const target = `${path}.invalid`;
   await fs.rename(path, target);
+  // Another process may have renamed a newer grant into place between the read
+  // and the rename. If what was moved is not the dead grant, put it back.
+  let movedRefreshToken: unknown;
+  try {
+    movedRefreshToken = (JSON.parse(await fs.readFile(target, "utf8")) as { refreshToken?: unknown }).refreshToken;
+  } catch {
+    movedRefreshToken = deadRefreshToken; // unreadable: nothing better to restore
+  }
+  if (movedRefreshToken !== deadRefreshToken) {
+    try {
+      await fs.link(target, path); // fails if a tokens.json exists again: keep that one
+      await fs.unlink(target);
+    } catch { /* tokens.json was recreated meanwhile; leave both */ }
+    return { status: "newer" };
+  }
   return { status: "moved", path: target };
 }

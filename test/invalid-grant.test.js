@@ -88,3 +88,27 @@ test("forceRefresh: invalid_grant moves tokens.json aside and says where; a rest
     }
   });
 });
+
+test("forceRefresh: a 400 that is not invalid_grant (e.g. gateway HTML) keeps tokens.json in place", async () => {
+  await withTokenPath(async (path) => {
+    await writeTokensAtomic(tokenFile("still-valid"));
+    const realFetch = globalThis.fetch;
+    for (const body of ["<html>Bad Request</html>", JSON.stringify({ error: "invalid_request" })]) {
+      globalThis.fetch = async () => new Response(body, { status: 400 });
+      try {
+        await assert.rejects(
+          () => forceRefresh(tokenFile("still-valid")),
+          (err) => {
+            assert.match(err.message, /refresh was rejected \(HTTP 400/);
+            assert.doesNotMatch(err.message, /moved to/);
+            return true;
+          }
+        );
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+      assert.equal(await exists(path), true);
+      assert.equal(await exists(`${path}.invalid`), false);
+    }
+  });
+});

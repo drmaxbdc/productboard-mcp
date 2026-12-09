@@ -126,6 +126,18 @@ async function performRefresh(current: TokenFile): Promise<TokenFile> {
         );
       }
 
+      if (code !== "invalid_grant") {
+        // Not a verdict on the grant (invalid_request, a gateway 400 with a non-JSON
+        // body, …): keep tokens.json, which may still be valid.
+        throw createAuthError(
+          "expired",
+          `OAuth refresh was rejected (HTTP 400${code ? `, ${code}` : ""}): ${detail}\n\n` +
+            `Restart this MCP server (in Claude Code: /mcp → reconnect) to retry. If it keeps failing, ` +
+            `delete ${getTokenPath()} and restart to sign in again.`,
+          "restart_mcp"
+        );
+      }
+
       throw createAuthError(
         "expired",
         `OAuth refresh token has expired or was revoked. ${detail}\n\n` +
